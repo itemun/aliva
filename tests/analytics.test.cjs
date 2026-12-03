@@ -46,6 +46,16 @@ test('Local files and other hosts stay inert; tag failures leave the application
  const {api,calls,scripts}=setup();assert.doesNotThrow(()=>scripts[0].onerror());
  assert.equal(scripts[0].removed,true);assert.equal(api.track('aliva_pdf_download'),false);assert.equal(calls.length,1);
 });
+test('Custom Aliva domains enable the same protected counter; lookalike domains do not',()=>{
+ for(const url of ['https://aliva.dev/','https://www.aliva.dev/']){
+  const {api,calls,scripts}=setup(url+'?private=must-not-send#questionnaire');
+  assert.equal(scripts.length,1);assert.equal(calls[0][2].url,url);assert.equal(calls[0][2].webvisor,false);
+  assert.equal(api.track('aliva_pdf_download'),true);assert.equal(calls.at(-1).length,3);
+ }
+ for(const url of ['http://aliva.dev/','https://aliva.dev.example.org/','https://other.aliva.dev/','https://notaliva.dev/']){
+  const {calls,scripts}=setup(url);assert.equal(calls.length,0);assert.equal(scripts.length,0);
+ }
+});
 test('No health-dependent or arbitrary field event is in the allowlist; protected card stays excluded',()=>{
  const {api}=setup();assert(!api.goals.some(g=>/smoking|diabetes|country|age|sex|weight|waist|years|quit|refin/.test(g)));
  const html=fs.readFileSync(path.join(__dirname,'../src/landing.template.html'),'utf8');assert(html.includes('card ym-hide-content ym-disable-clickmap ym-disable-submit ym-disable-keys'));

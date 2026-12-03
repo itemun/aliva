@@ -1096,7 +1096,7 @@ if(typeof module!=='undefined'&&module.exports)module.exports=root.AlivaPDF;
  if(window.AlivaAnalytics)return;
  const COUNTER_ID=114646189;
  const goals=Object.freeze(['aliva_app_store_click','aliva_google_play_click','aliva_pdf_download','aliva_example_pdf_download','aliva_questionnaire_open','aliva_questionnaire_start','aliva_profile_complete','aliva_measurements_complete','aliva_plan_ready','aliva_view_how_it_works','aliva_view_example','aliva_view_sources','aliva_view_app']);
- const location=window.location,production=location?.protocol==='https:'&&location.hostname==='itemun.github.io'&&/^\/aliva(?:\/|$)/.test(location.pathname);
+ const location=window.location,production=location?.protocol==='https:'&&(['aliva.dev','www.aliva.dev'].includes(location.hostname)||(location.hostname==='itemun.github.io'&&/^\/aliva(?:\/|$)/.test(location.pathname)));
  const seen=new Set();let active=false,observer=null;
  function track(goal,once=false){
   if(!goals.includes(goal)||!active||!production||window['disableYaCounter'+COUNTER_ID]===true)return false;

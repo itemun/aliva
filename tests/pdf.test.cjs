@@ -19,7 +19,7 @@ test('Every rule has a purpose, including optional routes and age/diabetes varia
  assert.equal(seen.size,Object.keys(PDF.purposes).length);
 });
 test('PDF has one first-page link per actual recommendation, with valid page destinations and source URLs',async()=>{
- for(const profile of [{...basic,age:64,diabetes:'two',smoking:'current',years:40,cigs:20,symptoms:'yes',medicalHistory:'yes',familyHistory:'yes'},{...basic,country:'kz',sex:'male',age:39},{...basic,country:'kz'},{...basic,country:'kz',age:65,sex:'male',smoking:'current',years:40,cigs:20,symptoms:'yes',medicalHistory:'yes',familyHistory:'yes'},{...basic,country:'kz',age:76,diabetes:'two'},basic,{...basic,age:65,diabetes:'two',smoking:'current',years:40,cigs:20,symptoms:'yes',medicalHistory:'yes',familyHistory:'yes'},{country:'ru',sex:'male',age:50,diabetes:'other',smoking:'former'}]){
+ for(const profile of [{...basic,waist:''},{...basic,age:64,diabetes:'two',smoking:'current',years:40,cigs:20,symptoms:'yes',medicalHistory:'yes',familyHistory:'yes'},{...basic,country:'kz',sex:'male',age:39},{...basic,country:'kz'},{...basic,country:'kz',age:65,sex:'male',smoking:'current',years:40,cigs:20,symptoms:'yes',medicalHistory:'yes',familyHistory:'yes'},{...basic,country:'kz',age:76,diabetes:'two'},basic,{...basic,age:65,diabetes:'two',smoking:'current',years:40,cigs:20,symptoms:'yes',medicalHistory:'yes',familyHistory:'yes'},{country:'ru',sex:'male',age:50,diabetes:'other',smoking:'former'}]){
   const plan=R.buildPlan(profile),before=JSON.stringify(plan);
   const bytes=await PDF.create(plan,{example:true});assert.equal(JSON.stringify(plan),before);
   const doc=await PDFLib.PDFDocument.load(bytes),pages=doc.getPages();assert(pages.length>3);

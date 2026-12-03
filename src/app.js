@@ -10,11 +10,11 @@ const names={profile:'О Вас',measurements:'Ваши измерения',smok
 const radio=(name,value,label)=>`<label class="option"><input type="radio" name="${name}" value="${value}" ${data[name]===value?'checked':''}><span>${label}</span></label>`;
 const number=(name,label,unit,placeholder,min=0,required=false)=>`<label class="field" for="${name}"><span>${label}</span><span class="input-box"><input id="${name}" name="${name}" type="number" inputmode="${name==='age'?'numeric':'decimal'}" min="${min}" ${name==='age'?'max="120" step="1"':`max="${AlivaRules.limits[name]?.[1]??120}" step="any"`} ${required?'required':''} value="${data[name]}" placeholder="${placeholder}" autocomplete="off"><span>${unit}</span></span></label>`;
 const heading=(title,sub='')=>`<div class="heading"><h2>${title}</h2>${sub?`<p class="subtitle">${sub}</p>`:''}</div>`;
-const measurement=(key,label,unit,placeholder)=>`<div class="measurement-row"><div class="field-name"><label for="${key}">${label}</label>${key==='waist'?'<button class="help" id="waist-help" aria-label="Как измерить окружность талии">?</button>':''}</div><div class="input-box"><input id="${key}" name="${key}" type="number" inputmode="decimal" step="any" min="${AlivaRules.limits[key][0]}" max="${AlivaRules.limits[key][1]}" value="${data[key]}" placeholder="${placeholder}" autocomplete="off" required><span>${unit}</span></div></div>`;
+const measurement=(key,label,unit,placeholder)=>`<div class="measurement-row"><div class="field-name"><label for="${key}">${label}${key==='waist'?'<small class="measurement-optional">необязательно</small>':''}</label>${key==='waist'?'<button class="help" id="waist-help" aria-label="Как измерить окружность талии">?</button>':''}</div><div class="input-box"><input id="${key}" name="${key}" type="number" inputmode="decimal" step="any" min="${AlivaRules.limits[key][0]}" max="${AlivaRules.limits[key][1]}" value="${data[key]}" placeholder="${placeholder}" autocomplete="off" ${key==='waist'?'':'required'}><span>${unit}</span></div></div>`;
 const measurementIssue=values=>{
  for(const [key,label] of [['height','рост'],['weight','вес'],['waist','окружность талии']]){
   const value=values[key],n=Number(value),[min,max]=AlivaRules.limits[key];
-  if(value===null||value===undefined||String(value).trim()==='')return {field:key,message:`Укажите ${label}, чтобы продолжить.`};
+  if(value===null||value===undefined||String(value).trim()===''){if(key==='waist')continue;return {field:key,message:`Укажите ${label}, чтобы продолжить.`};}
   if(!Number.isFinite(n)||n<min||n>max)return {field:key,message:`Проверьте ${label}: допустимо от ${min} до ${max}.`};
  }
  return null;
@@ -52,6 +52,7 @@ function resultSummaryHTML(){
   ${plan.stale?'<p class="plan-summary-warning">Версия требует обновления. Не используйте её как актуальный план.</p>':''}
   <button class="primary plan-download" id="summary-download" ${pdfBusy?'disabled':''}>${pdfBusy?'Готовим PDF…':pdfRequested?'Скачать PDF ещё раз ↓':isExample?'Скачать пример плана ↓':'Скачать мой план ↓'}</button>
   <p class="plan-save-note">PDF сохранится на Вашем устройстве.</p>
+  ${plan.metrics.waistHeightRatio===null?'<p class="plan-missing-note">Талия не указана — оценка по этому измерению не рассчитана.</p>':''}
   <details class="plan-disclosure" id="summary-info" ${resultInfoOpen?'open':''}><summary>О плане и источниках</summary><div>
    <p>${escape(AlivaRules.countryBasis(plan.profile.country))} В PDF — пояснения к каждому пункту, источники, глоссарий и повседневные ориентиры ВОЗ.</p>
    <p>Это базовый список, а не назначения. Жалобы, беременность, операции, наследственность и прошлые отклонения могут изменить его. Сроки повторения нужно уточнить по истории обследований и результатам.</p>
@@ -110,7 +111,7 @@ function render(){
  }else if(step==='profile'){
   html=heading('Пара минут до плана')+`<div class="fields"><label class="field country-field" for="country"><span>В какой стране Вы обычно получаете медицинскую помощь?</span><select class="select" id="country" name="country" required><option value="" disabled>Выберите страну</option>${Object.entries(AlivaRules.countries).map(([value,label])=>`<option value="${value}">${label}</option>`).join('')}</select></label><fieldset><legend>Ваш пол</legend><div class="options two">${radio('sex','male','Мужской')}${radio('sex','female','Женский')}</div></fieldset>${number('age','Сколько Вам полных лет?','лет','Например, 35',18,true)}</div>`;
  }else if(step==='measurements'){
-  html=heading('Ваши измерения','Укажите рост, вес и окружность талии. Все три поля обязательны.')+`<div class="fields measurements">${measurement('height','Рост','см','170')}${measurement('weight','Вес','кг','65')}${measurement('waist','Талия','см','80')}</div>`;
+  html=heading('Ваши измерения','Укажите рост и вес. Талию можно пропустить, если сейчас нет измерения.')+`<div class="fields measurements">${measurement('height','Рост','см','170')}${measurement('weight','Вес','кг','65')}${measurement('waist','Талия','см','80')}</div>`;
  }else if(step==='smoking'){
   html=heading('Курите ли Вы сигареты?','Учитываем и курение в прошлом.')+`<div class="options smoking">${radio('smoking','never','Никогда не курил(а) регулярно')}${radio('smoking','current','Курю сейчас')}${radio('smoking','former','Бросил(а)')}</div>`;
  }else if(step==='years'){

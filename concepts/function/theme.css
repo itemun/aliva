@@ -283,3 +283,43 @@ body.app-dialog-open{overflow:hidden}
 /* The back-arrow glyph must not enlarge the action row on short screens. */
 @media(max-height:540px){.questionnaire-section .back{line-height:1}}
 
+
+/* The approved result is a document handoff; supporting information stays folded. */
+.questionnaire-section .card.showing-result-summary{height:auto;min-height:0;gap:0;padding:34px}
+.questionnaire-section .showing-result-summary .stage{flex:none;overflow:visible;padding:0;margin:0}
+.questionnaire-section .showing-result-summary>.actions,.questionnaire-section .showing-result-summary>.card-note{display:none}
+.plan-summary{width:100%;text-align:left}
+.plan-summary-eyebrow{display:flex;align-items:center;gap:8px;color:#a46040;font-size:11px;letter-spacing:1.3px}
+.plan-summary-eyebrow>span{display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#eee3d3;font-size:13px}
+.questionnaire-section .plan-summary h2{font-size:35px;line-height:1.16;font-weight:400;margin:20px 0 16px}
+.plan-summary-intro{font-size:15px;line-height:1.7;color:#81776b;margin:0}
+.plan-document{display:flex;align-items:center;gap:18px;background:#f4ede2;border:1px solid #e8ddce;border-radius:12px;padding:22px 18px;margin:26px 0 22px}
+.plan-document svg{width:42px;height:54px;flex-shrink:0;fill:none;stroke:#a46040;stroke-width:1.5;stroke-linejoin:round}
+.plan-document strong{font-size:15px;font-weight:600;line-height:1.5}
+.plan-document p{font-size:12px;line-height:1.6;color:#81776b;margin:5px 0 0}
+.questionnaire-section .plan-download{width:100%;min-height:54px;font-size:16px;padding:12px 16px;line-height:1.4}
+.plan-save-note{text-align:center;color:#81776b;font-size:11px;line-height:1.6;margin:12px 0 0}
+.plan-summary-warning{font-size:13px;line-height:1.6;color:#914a32;margin:0 0 18px}
+.plan-disclosure{margin-top:26px;border-top:1px solid #e1d6c6;padding-top:18px;font-size:13px}
+.plan-disclosure summary{display:flex;justify-content:space-between;align-items:center;gap:12px;cursor:pointer;list-style:none;padding:4px 0}
+.plan-disclosure summary::-webkit-details-marker{display:none}
+.plan-disclosure summary::after{content:'+';color:#a46040;font-size:20px;line-height:1}
+.plan-disclosure[open] summary::after{content:'−'}
+.plan-disclosure p{color:#81776b;font-size:12px;line-height:1.7;margin:16px 0}
+.plan-summary-footer{text-align:center;margin-top:20px}
+.plan-summary .text-button{font-size:12px;padding:8px 0}
+@media(min-width:1001px){
+ .questionnaire-layout:has(.showing-result-summary){align-items:start}
+ .questionnaire-layout:has(.showing-result-summary) .app-preview{min-height:0}
+}
+@media(max-width:680px){
+ .questionnaire-section .card.showing-result-summary{padding:25px 22px}
+ .questionnaire-section .plan-summary h2{font-size:31px}
+ .plan-summary-intro{font-size:14px}
+ .plan-document{padding:18px 14px;gap:13px}
+ .plan-document strong{font-size:13px}
+ .plan-document p{font-size:11px}
+ .questionnaire-section .plan-download{font-size:15px}
+ .plan-save-note{font-size:10px}
+ .plan-disclosure summary{font-size:12px}
+}

@@ -19,6 +19,7 @@
   }else target.scrollIntoView({behavior,block:'start'});
   target.focus({preventScroll:true});updateHeader();
  };
+ document.addEventListener('aliva:result-ready',()=>requestAnimationFrame(()=>goSection('questionnaire',false)));
  const start=(trackOpen=true)=>{
   if(trackOpen!==false)window.AlivaAnalytics?.track('aliva_questionnaire_open',true);
   if(location.hash!=='#questionnaire')history.pushState(null,'','#questionnaire');

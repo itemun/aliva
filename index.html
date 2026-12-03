@@ -340,6 +340,46 @@ body.app-dialog-open{overflow:hidden}
 /* The back-arrow glyph must not enlarge the action row on short screens. */
 @media(max-height:540px){.questionnaire-section .back{line-height:1}}
 
+
+/* The approved result is a document handoff; supporting information stays folded. */
+.questionnaire-section .card.showing-result-summary{height:auto;min-height:0;gap:0;padding:34px}
+.questionnaire-section .showing-result-summary .stage{flex:none;overflow:visible;padding:0;margin:0}
+.questionnaire-section .showing-result-summary>.actions,.questionnaire-section .showing-result-summary>.card-note{display:none}
+.plan-summary{width:100%;text-align:left}
+.plan-summary-eyebrow{display:flex;align-items:center;gap:8px;color:#a46040;font-size:11px;letter-spacing:1.3px}
+.plan-summary-eyebrow>span{display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:#eee3d3;font-size:13px}
+.questionnaire-section .plan-summary h2{font-size:35px;line-height:1.16;font-weight:400;margin:20px 0 16px}
+.plan-summary-intro{font-size:15px;line-height:1.7;color:#81776b;margin:0}
+.plan-document{display:flex;align-items:center;gap:18px;background:#f4ede2;border:1px solid #e8ddce;border-radius:12px;padding:22px 18px;margin:26px 0 22px}
+.plan-document svg{width:42px;height:54px;flex-shrink:0;fill:none;stroke:#a46040;stroke-width:1.5;stroke-linejoin:round}
+.plan-document strong{font-size:15px;font-weight:600;line-height:1.5}
+.plan-document p{font-size:12px;line-height:1.6;color:#81776b;margin:5px 0 0}
+.questionnaire-section .plan-download{width:100%;min-height:54px;font-size:16px;padding:12px 16px;line-height:1.4}
+.plan-save-note{text-align:center;color:#81776b;font-size:11px;line-height:1.6;margin:12px 0 0}
+.plan-summary-warning{font-size:13px;line-height:1.6;color:#914a32;margin:0 0 18px}
+.plan-disclosure{margin-top:26px;border-top:1px solid #e1d6c6;padding-top:18px;font-size:13px}
+.plan-disclosure summary{display:flex;justify-content:space-between;align-items:center;gap:12px;cursor:pointer;list-style:none;padding:4px 0}
+.plan-disclosure summary::-webkit-details-marker{display:none}
+.plan-disclosure summary::after{content:'+';color:#a46040;font-size:20px;line-height:1}
+.plan-disclosure[open] summary::after{content:'−'}
+.plan-disclosure p{color:#81776b;font-size:12px;line-height:1.7;margin:16px 0}
+.plan-summary-footer{text-align:center;margin-top:20px}
+.plan-summary .text-button{font-size:12px;padding:8px 0}
+@media(min-width:1001px){
+ .questionnaire-layout:has(.showing-result-summary){align-items:start}
+ .questionnaire-layout:has(.showing-result-summary) .app-preview{min-height:0}
+}
+@media(max-width:680px){
+ .questionnaire-section .card.showing-result-summary{padding:25px 22px}
+ .questionnaire-section .plan-summary h2{font-size:31px}
+ .plan-summary-intro{font-size:14px}
+ .plan-document{padding:18px 14px;gap:13px}
+ .plan-document strong{font-size:13px}
+ .plan-document p{font-size:11px}
+ .questionnaire-section .plan-download{font-size:15px}
+ .plan-save-note{font-size:10px}
+ .plan-disclosure summary{font-size:12px}
+}
 </style><link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjI0IiByeD0iNSIgZmlsbD0iI2ZjZjhlZiIvPjxnIHN0cm9rZT0iI2E0NjA0MCIgc3Ryb2tlLXdpZHRoPSIxLjciIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHBhdGggZD0iTTcgMjBoMTBNMTAgMjBjNS41LTIuNS44LTYuNCAzLTEwIi8+PHBhdGggZD0iTTkuNSA5LjRjMS4xLjggMS44IDIuMiAyLjMgMy43LTIgLjQtMy41LjQtNC44LS4zLTEuMi0uNi0yLjMtMS45LTMtNC4yIDIuOC0uNSA0LjQgMCA1LjUuOFoiLz48cGF0aCBkPSJNMTQuMSA2YTcgNyAwIDAgMC0xLjEgNGMxLjktLjEgMy4zLS42IDQuMy0xLjQgMS0xIDEuNi0yLjMgMS43LTQuNi0yLjcuMS00LjEgMS00LjkgMloiLz48L2c+PC9zdmc+"></head>
 <body class="inline-questionnaire">
 <div class="shell">
@@ -1143,7 +1183,7 @@ if(typeof module!=='undefined'&&module.exports)module.exports=root.AlivaPDF;
 const $=id=>document.getElementById(id);
 const data={country:'',sex:'',age:'',height:'',weight:'',waist:'',smoking:'',years:'',cigs:'',quit:'',diabetes:'',symptoms:null,medicalHistory:null,familyHistory:null};
 let step='profile',overlay=null,resultPage=0,returnStep='profile',plan=null,resultTab='main',isExample=false,contentsPage=0,refineStep=0,refineDraft={};
-let pdfBusy=false,pdfRequested=false;
+let pdfBusy=false,pdfRequested=false,resultInfoOpen=false;
 const escape=text=>String(text).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const stages=()=>['profile','measurements','smoking',...(data.smoking&&data.smoking!=='never'?['years','cigs',...(data.smoking==='former'?['quit']:[])]:[]),'diabetes'];
 const names={profile:'О Вас',measurements:'Ваши измерения',smoking:'О здоровье',years:'О курении',cigs:'О курении',quit:'О курении',diabetes:'Последний вопрос'};
@@ -1177,24 +1217,38 @@ function calculate(example=false){
  if(missing){overlay=null;step='measurements';render();fail(missing.message,$(missing.field));return}
  const calculated=AlivaRules.buildPlan(example?sample:data,localDate());
  if(!calculated.ok){const e=calculated.errors[0];const fields={country:'profile',age:'profile',sex:'profile',height:'measurements',weight:'measurements',waist:'measurements',smoking:'smoking',years:'years',cigs:'cigs',quit:'quit',diabetes:'diabetes'};overlay=null;step=fields[e.field];render();fail(e.message,$(e.field));return}
- plan=calculated;isExample=example;pdfRequested=false;showOverlay('result');
+ plan=calculated;isExample=example;pdfRequested=false;resultInfoOpen=false;showOverlay('result');document.dispatchEvent(new Event('aliva:result-ready'));
  if(!example)window.AlivaAnalytics?.track('aliva_plan_ready',true);
+}
+function resultSummaryHTML(){
+ const count=plan.items.length,last=count%10,lastTwo=count%100;
+ const noun=last===1&&lastTwo!==11?'пункт':last>=2&&last<=4&&(lastTwo<12||lastTwo>14)?'пункта':'пунктов';
+ return `<div class="plan-summary">
+  <div class="plan-summary-eyebrow"><span aria-hidden="true">✓</span>${isExample?'ПРИМЕР · НЕ ВАШИ ДАННЫЕ':'ПО ВАШИМ ОТВЕТАМ'}</div>
+  <h2>${isExample?'Пример плана готов':'Ваш план готов'}</h2>
+  <p class="plan-summary-intro">Сохраните список обследований и обсудите его с врачом.</p>
+  <div class="plan-document"><svg viewBox="0 0 42 54" aria-hidden="true"><path d="M5 1h22l14 14v38H1V5a4 4 0 0 1 4-4Z"/><path d="M27 1v14h14M10 25h22M10 32h22M10 39h14"/></svg><div><strong>План профилактики на год</strong><p>${count} ${noun} с пояснениями и источниками</p></div></div>
+  ${plan.context.reviewNeeded?'<p class="plan-summary-warning">Сначала обсудите с врачом отмеченные в плане риски.</p>':''}
+  ${plan.stale?'<p class="plan-summary-warning">Версия требует обновления. Не используйте её как актуальный план.</p>':''}
+  <button class="primary plan-download" id="summary-download" ${pdfBusy?'disabled':''}>${pdfBusy?'Готовим PDF…':pdfRequested?'Скачать PDF ещё раз ↓':isExample?'Скачать пример плана ↓':'Скачать мой план ↓'}</button>
+  <p class="plan-save-note">PDF сохранится на Вашем устройстве.</p>
+  <details class="plan-disclosure" id="summary-info" ${resultInfoOpen?'open':''}><summary>О плане и источниках</summary><div>
+   <p>${escape(AlivaRules.countryBasis(plan.profile.country))} В PDF — пояснения к каждому пункту, источники, глоссарий и повседневные ориентиры ВОЗ.</p>
+   <p>Это базовый список, а не назначения. Жалобы, беременность, операции, наследственность и прошлые отклонения могут изменить его. Сроки повторения нужно уточнить по истории обследований и результатам.</p>
+   <p>Правила ${escape(plan.version)} · проверка основы: ${escape(plan.reviewed)}. Клиническая экспертиза ещё не проведена.</p>
+   ${isExample?'':'<button class="text-button" id="summary-refine">Уточнить план →</button>'}
+  </div></details>
+  <div class="plan-summary-footer"><button class="text-button" id="summary-edit">${isExample?'Заполнить свою анкету':'Изменить ответы'}</button></div>
+ </div>`;
 }
 function resultHTML(){
  const r=resultPage?plan.items[resultPage-1]:null;
  const tabs=`<div class="result-tabs" role="group" aria-label="Информация о пункте">${[['main','План'],['details','Важно'],['source','Источник']].map(([key,title])=>`<button type="button" id="tab-${key}" data-result-tab="${key}" aria-pressed="${resultTab===key}">${title}</button>`).join('')}</div>`;
  let content='';
- if(!r){
-  const m=plan.metrics;
-  const metrics=[m.bmi!==null?`ИМТ ${m.bmi.toFixed(1).replace('.',',')}`:'ИМТ: нет данных',m.packYears!==null?`${m.packYears.toFixed(1).replace('.',',')} пачка-лет`:plan.profile.smoking==='never'?'Не курите регулярно':'Стаж: неполные данные'].join(' · ');
-  if(resultTab==='main')content=heading(isExample?'Пример: женщина, 45 лет':['ru','kz'].includes(plan.profile.country)?'Ваш план на год':'Предварительный план')+`<p class="result-text">${plan.items.length} пунктов: обследования и вопросы врачу. ${plan.context.reviewNeeded?'Сначала обсудите отмеченные риски.':''}</p><p class="result-caption metrics">${escape(metrics)}</p><p class="result-caption">В PDF — чек-лист, привычки по ВОЗ, объяснения и источники.</p>${AlivaRules.countryNotice(plan.profile.country)?`<p class="country-notice">${escape(AlivaRules.countryNotice(plan.profile.country))}</p>`:''}`;
-  if(resultTab==='details')content=heading('Что учесть перед началом')+'<p class="result-text">Это базовый список, а не назначения. Жалобы, беременность, операции, наследственность и прошлые отклонения могут изменить его.</p><p class="result-text">Неизвестные данные не считаем нормой. Сроки повторения действуют после уточнения истории и результатов. Полный план лечения диабета здесь не рассчитывается.</p>';
-  if(resultTab==='source')content=heading('Как сформирован план')+`<p class="result-text">${escape(AlivaRules.countryBasis(plan.profile.country))} Ссылки есть у каждого пункта.</p><p class="result-caption">Правила ${plan.version} · проверка основы: ${escape(plan.reviewed)}.<br>Пересмотр — до 01.03.2027. Клиническая экспертиза ещё не проведена.</p>${plan.stale?'<p class="error">Версия требует обновления. Не используйте её как актуальный план.</p>':''}`;
- }else{
+ if(!r)return resultSummaryHTML();
   if(resultTab==='main')content=heading(r.title)+`<p class="result-text">${escape(r.reason)}</p><div class="result-when"><strong>${escape(r.when)}</strong><span>${escape(r.repeat)}</span></div>`;
   if(resultTab==='details')content=heading(r.title)+`<p class="result-text">${escape(r.detail)}</p>`;
   if(resultTab==='source')content=heading('Основание пункта')+`<div class="source-list">${r.refs.map(key=>{const s=AlivaRules.sources[key];return `<p><a href="${s.url}" target="_blank" rel="noopener noreferrer">${escape(s.label)} ↗</a><span>${escape(s.version)}</span></p>`}).join('')}</div><p class="result-caption">${escape(r.locator)}</p>`;
- }
  return `<div class="result-view"><div class="result-top"><span class="result-mark">${r?escape(AlivaRules.labels[r.section]):isExample?'ПРИМЕР · НЕ ВАШИ ДАННЫЕ':'ПО ВАШИМ ОТВЕТАМ'}</span>${r?`<button id="show-contents" class="contents-trigger" aria-label="Все пункты плана">${resultPage} / ${plan.items.length} <span aria-hidden="true">☰</span></button>`:''}</div><div class="result-body">${content}</div>${tabs}</div>`;
 }
 
@@ -1214,6 +1268,7 @@ function render(){
  $('card-note').innerHTML=overlay==='result'?`<button class="text-button" id="edit-answers">${isExample?'Заполнить свою анкету':'Изменить ответы'}</button>${isExample?'<span>Пример</span>':'<button class="text-button" id="refine-plan">Уточнить план ↗</button>'}`:overlay==='refine'?'<button class="text-button" id="cancel-refine">Вернуться без изменений</button>':'Ответы остаются только в Вашем браузере.';
  document.querySelector('.card').classList.toggle('showing-profile',!overlay&&step==='profile');
  document.querySelector('.card').classList.toggle('showing-result',overlay==='result');
+ document.querySelector('.card').classList.toggle('showing-result-summary',overlay==='result'&&resultPage===0);
  document.querySelector('.card').classList.toggle('showing-contents',overlay==='contents');
  $('edit-answers')?.addEventListener('click',restore);
  $('refine-plan')?.addEventListener('click',startRefinement);
@@ -1248,6 +1303,10 @@ function render(){
   html=heading('Диагностирован ли у Вас диабет?','Имеем в виду диагноз, установленный врачом.')+`<label class="field" for="diabetes"><span>Выберите ответ</span><select class="select" id="diabetes" name="diabetes" required><option value="">Выберите ответ</option><option value="no">Не диагностирован</option><option value="one">Да, 1-й тип</option><option value="two">Да, 2-й тип</option><option value="other">Да, другой тип или не знаю тип</option></select></label><p class="subtitle" style="margin-top:16px">Предполагается отсутствие регулярных обследований.</p>`;
  }
  $('stage').innerHTML=html;
+ $('summary-download')?.addEventListener('click',downloadPlan);
+ $('summary-edit')?.addEventListener('click',restore);
+ $('summary-refine')?.addEventListener('click',startRefinement);
+ $('summary-info')?.addEventListener('toggle',event=>{resultInfoOpen=event.currentTarget.open});
  if(!overlay&&step==='profile')$('country').value=data.country;
  if(!overlay&&step==='diabetes')$('diabetes').value=data.diabetes;
  $('waist-help')?.addEventListener('click',()=>showOverlay('waist'));
@@ -1297,7 +1356,7 @@ function validate(){
 $('next').addEventListener('pointerdown',event=>{if(step==='measurements'&&document.documentElement.classList.contains('keyboard'))event.preventDefault()});
 async function downloadPlan(){
  if(pdfBusy)return;
- const exportedPlan=plan,exportedExample=isExample;
+ const exportedPlan=plan,exportedExample=isExample,restoreDownloadFocus=document.activeElement?.id==='summary-download';
  pdfBusy=true;render();
  try{
   const bytes=await AlivaPDF.create(exportedPlan,{example:exportedExample});
@@ -1306,7 +1365,7 @@ async function downloadPlan(){
   window.AlivaAnalytics?.track(exportedExample?'aliva_example_pdf_download':'aliva_pdf_download');
   setTimeout(()=>URL.revokeObjectURL(url),60000);if(plan===exportedPlan)pdfRequested=true;
  }catch{fail('Не удалось подготовить PDF. Попробуйте ещё раз.');}
- finally{pdfBusy=false;const error=$('error').hidden?null:$('error').textContent;render();if(error)fail(error)}
+ finally{pdfBusy=false;const error=$('error').hidden?null:$('error').textContent;render();if(error)fail(error);if(restoreDownloadFocus)$('summary-download')?.focus({preventScroll:true})}
 }
 $('next').addEventListener('click',()=>{
  if(overlay==='result'&&resultPage===0){downloadPlan();return}
@@ -1362,6 +1421,7 @@ render();size();
   }else target.scrollIntoView({behavior,block:'start'});
   target.focus({preventScroll:true});updateHeader();
  };
+ document.addEventListener('aliva:result-ready',()=>requestAnimationFrame(()=>goSection('questionnaire',false)));
  const start=(trackOpen=true)=>{
   if(trackOpen!==false)window.AlivaAnalytics?.track('aliva_questionnaire_open',true);
   if(location.hash!=='#questionnaire')history.pushState(null,'','#questionnaire');

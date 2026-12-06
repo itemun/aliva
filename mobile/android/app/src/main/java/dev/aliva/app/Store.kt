@@ -1,0 +1,215 @@
+package dev.aliva.app
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.AtomicFile
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.security.MessageDigest
+import java.util.UUID
+
+@Serializable data class SuggestedTask(val title:String, val date:String?=null, val evidence:String="",val sourcePage:Int?=null,val identity:String?=null)
+@Serializable data class PageText(val page:Int,val text:String,val status:String="ok")
+@Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
+@Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
+@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0)
+@Serializable data class Task(val id:String=UUID.randomUUID().toString(),val title:String,val person:String="Я",val due:Long?=null,val remind:Boolean=false,val done:Boolean=false,val documentId:String?=null,val evidence:String="",val notifiedAt:Long?=null,val dateOnly:Boolean=false,val suggestionId:String?=null)
+@Serializable data class ExamGroup(val id:String=UUID.randomUUID().toString(),val name:String,val person:String="Я",val date:String="")
+@Serializable data class Library(val documents:List<Document> = emptyList(),val tasks:List<Task> = emptyList(),val groups:List<ExamGroup> = emptyList())
+fun SuggestedTask.key():String=identity ?: MessageDigest.getInstance("SHA-256").digest((title+"\u0000"+evidence+"\u0000"+date.orEmpty()).toByteArray()).joinToString(""){"%02x".format(it)}
+fun Library.taskForSuggestion(documentId:String,s:SuggestedTask):Task?=tasks.firstOrNull{it.documentId==documentId && (it.suggestionId==s.key() || it.suggestionId==null && it.title==s.title && it.evidence==s.evidence)}
+private fun Library.cleanGroups()=copy(groups=groups.filter{g->documents.any{it.groupId==g.id}})
+
+val json = Json { ignoreUnknownKeys=true; encodeDefaults=true }
+
+class Store(val context:Context) {
+    private val lock=Mutex()
+    private val file=AtomicFile(File(context.filesDir,"aliva-library.json"))
+    val state=MutableStateFlow(Library())
+    val ready=MutableStateFlow(false)
+    val failure=MutableStateFlow<String?>(null)
+    suspend fun load()=withContext(Dispatchers.IO) { lock.withLock {
+        try { state.value=if(file.baseFile.exists()) json.decodeFromString<Library>(file.openRead().bufferedReader().use{it.readText()}) else Library(); ready.value=true }
+        catch(e:Exception){ failure.value="Не удалось открыть библиотеку. Данные не перезаписаны." }
+    } }
+    suspend fun change(block:(Library)->Library)=withContext(Dispatchers.IO) { lock.withLock {
+        check(ready.value){"Библиотека ещё не открыта"}
+        val next=block(state.value)
+        val stream=file.startWrite()
+        try { stream.write(json.encodeToString(next).toByteArray()); file.finishWrite(stream); state.value=next }
+        catch(e:Exception){file.failWrite(stream);throw e}
+    } }
+    fun original(d:Document)=File(context.filesDir,"documents/${d.filename}")
+    suspend fun import(uri:Uri,person:String):Document=withContext(Dispatchers.IO) {
+        val resolver=context.contentResolver
+        val mime=resolver.getType(uri) ?: "application/octet-stream"
+        require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются PDF, JPEG, PNG и WebP"}
+        var name="Документ"
+        resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())name=it.getString(0) ?: name}
+        val directory=File(context.filesDir,"documents").apply{mkdirs()}
+        val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
+        val target=File(directory,"${UUID.randomUUID()}.$extension")
+        try {
+            resolver.openInputStream(uri)!!.use { input -> target.outputStream().use{output->
+                val buffer=ByteArray(8192);var total=0L
+                while(true){val n=input.read(buffer);if(n<0)break;total+=n;require(total<=20*1024*1024){"Максимальный размер — 20 МБ"};output.write(buffer,0,n)}
+                require(total>0){"Файл пуст"}
+            } }
+            val digest=MessageDigest.getInstance("SHA-256").digest(target.readBytes()).joinToString(""){"%02x".format(it)}
+            // Duplicate check and metadata commit share a lock via change.
+            var document=Document(name=name,filename=target.name,mime=mime,hash=digest,person=person.trim().ifBlank{"Я"})
+            change { library ->
+                val duplicate=library.documents.firstOrNull{it.hash==digest && it.person==document.person}
+                if(duplicate!=null){document=duplicate;library}else library.copy(documents=library.documents+document)
+            }
+            if(document.filename!=target.name)target.delete()
+            document
+        } catch(e:Exception){target.delete();throw e}
+    }
+    suspend fun saveTask(task:Task):Task{
+        var saved=task
+        change{library->
+            val previous=library.tasks.firstOrNull{it.id==task.id}
+            // Changing the source invalidates the quote and recognition identity, even if a caller forgets.
+            saved=if(previous!=null && previous.documentId!=task.documentId)task.copy(evidence="",suggestionId=null) else task
+            if(previous!=null && previous.documentId==saved.documentId && saved.evidence==previous.evidence && saved.suggestionId==null){
+                if(previous.suggestionId!=null)saved=saved.copy(suggestionId=previous.suggestionId)
+                val source=library.documents.firstOrNull{it.id==previous.documentId}?.extraction?.tasks?.firstOrNull{it.title==previous.title && it.evidence==previous.evidence}
+                if(source!=null && saved.suggestionId==null)saved=saved.copy(suggestionId=source.key())
+            }
+            require(saved.documentId==null || library.documents.any{it.id==saved.documentId && it.person==saved.person}){"Документ-основание больше недоступен"}
+            val duplicate=if(previous==null && saved.suggestionId!=null)library.tasks.firstOrNull{it.documentId==saved.documentId && it.suggestionId==saved.suggestionId} else null
+            if(duplicate!=null){saved=duplicate;library}else library.copy(tasks=library.tasks.filterNot{it.id==saved.id}+saved)
+        }
+        Reminders.schedule(context,saved);return saved
+    }
+    suspend fun deleteTask(task:Task){change{it.copy(tasks=it.tasks.filterNot{t->t.id==task.id})};Reminders.cancel(context,task.id)}
+    suspend fun deleteDocument(d:Document){
+        val current=state.value.documents.firstOrNull{it.id==d.id} ?: return
+        val files=(current.pages.map{it.filename}+current.filename).filter{it.isNotBlank()}.distinct()
+        change{it.copy(documents=it.documents.filterNot{x->x.id==d.id},tasks=it.tasks.map{t->if(t.documentId==d.id)t.copy(documentId=null,evidence="",suggestionId=null) else t}).cleanGroups()}
+        withContext(Dispatchers.IO){files.forEach{deleteUnused(it)}}
+    }
+    suspend fun saveExtraction(id:String,e:Extraction,expectedRevision:Int?=null){change{library->library.copy(documents=library.documents.map{d->
+        if(d.id!=id)d else {
+            check(expectedRevision==null || d.revision==expectedRevision){"Страницы изменились. Запустите распознавание ещё раз."}
+            val tasks=e.tasks.map{n->
+                val candidates=d.extraction?.tasks.orEmpty().filter{it.evidence.trim()==n.evidence.trim()}
+                val old=candidates.firstOrNull{it.title==n.title} ?: candidates.singleOrNull()
+                if(old!=null)n.copy(identity=old.key())else n
+            }
+            d.copy(extraction=e.copy(tasks=tasks),reviewed=false,recognizedRevision=d.revision)
+        }
+    })}}
+    private fun deleteUnused(filename:String){
+        if(state.value.documents.none{d->d.pages.any{it.filename==filename} || d.pages.isEmpty() && d.filename==filename})File(context.filesDir,"documents/$filename").delete()
+    }
+    fun pages(d:Document):List<DocumentPage>{
+        if(d.pages.isNotEmpty())return d.pages
+        if(d.filename.isBlank())return emptyList()
+        val count=if(d.mime=="application/pdf")android.os.ParcelFileDescriptor.open(original(d),android.os.ParcelFileDescriptor.MODE_READ_ONLY).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else 1
+        return (0 until count).map{DocumentPage(id="${d.id}-page-$it",filename=d.filename,mime=d.mime,hash=d.hash,pdfIndex=it)}
+    }
+    suspend fun createDraft():Document{
+        val d=Document(name="Новое исследование",filename="",mime="image/jpeg",hash="",draft=true)
+        change{it.copy(documents=it.documents+d)};return d
+    }
+    private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1)
+    suspend fun addPages(id:String,uri:Uri,replaceId:String?=null)=withContext(Dispatchers.IO){
+        val resolver=context.contentResolver;val mime=resolver.getType(uri) ?: ""
+        require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются фото JPEG, PNG, WebP и PDF"}
+        val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
+        val file=File(context.filesDir,"documents/${UUID.randomUUID()}.$extension");file.parentFile!!.mkdirs()
+        try{
+            resolver.openInputStream(uri)!!.use{input->file.outputStream().use{output->
+                val buffer=ByteArray(8192);var total=0L
+                while(true){val n=input.read(buffer);if(n<0)break;total+=n;require(total<=20*1024*1024){"Файл больше 20 МБ"};output.write(buffer,0,n)}
+                require(total>0){"Файл пуст"}
+            }}
+            val hash=MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString(""){"%02x".format(it)}
+            val count=if(mime=="application/pdf")android.os.ParcelFileDescriptor.open(file,android.os.ParcelFileDescriptor.MODE_READ_ONLY).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else{
+                val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true};android.graphics.BitmapFactory.decodeFile(file.path,bounds)
+                require(bounds.outWidth>0 && bounds.outHeight>0){"Не удалось прочитать фото"};1
+            }
+            var removed:String?=null
+            change{library->
+                val d=library.documents.firstOrNull{it.id==id} ?: error("Черновик не найден")
+                val current=pages(d).toMutableList()
+                val replacement=replaceId?.let{rid->current.indexOfFirst{it.id==rid}.also{require(it>=0){"Страница уже удалена"}}}
+                require(current.size+count-(if(replacement!=null)1 else 0)<=10){"В одном документе пока можно сохранить до 10 страниц"}
+                require(replacement==null || count==1){"Для пересъёмки выберите одну страницу"}
+                if(replacement==null && current.any{it.hash==hash})error("Этот файл уже добавлен в документ")
+                val added=(0 until count).map{DocumentPage(filename=file.name,mime=mime,hash=hash,pdfIndex=it)}
+                if(replacement!=null){removed=current[replacement].filename;current[replacement]=added.single()}else current.addAll(added)
+                library.copy(documents=library.documents.map{if(it.id==id)revised(d,current)else it})
+            }
+            removed?.let{deleteUnused(it)}
+        }catch(e:Exception){deleteUnused(file.name);throw e}
+    }
+    suspend fun movePage(id:String,pageId:String,delta:Int)=withContext(Dispatchers.IO){change{library->
+        library.copy(documents=library.documents.map{d->if(d.id!=id)d else{
+            val list=pages(d).toMutableList();val index=list.indexOfFirst{it.id==pageId};val target=index+delta
+            require(index>=0 && target in list.indices){"Нельзя переместить страницу"}
+            val page=list.removeAt(index);list.add(target,page);revised(d,list)
+        }})
+    }}
+    suspend fun removePage(id:String,pageId:String)=withContext(Dispatchers.IO){
+        var removed:String?=null
+        change{library->library.copy(documents=library.documents.map{d->if(d.id!=id)d else{
+            val list=pages(d);require(d.draft || list.size>1){"В документе должна остаться хотя бы одна страница"}
+            removed=list.firstOrNull{it.id==pageId}?.filename;require(removed!=null){"Страница не найдена"}
+            revised(d,list.filterNot{it.id==pageId})
+        }})};removed?.let{deleteUnused(it)}
+    }
+    suspend fun finishDraft(id:String,person:String,name:String?=null){require(person.isNotBlank());change{library->
+        library.copy(documents=library.documents.map{d->if(d.id!=id)d else{
+            require(d.pages.isNotEmpty() || d.filename.isNotBlank()){"Сначала добавьте страницу"}
+            d.copy(draft=false,person=person.trim(),name=name?.trim()?.ifBlank{d.name} ?: d.name,groupId=if(d.person==person.trim())d.groupId else null)
+        }},tasks=library.tasks.map{if(it.documentId==id)it.copy(person=person.trim())else it})
+    }}
+
+    suspend fun confirm(id:String,title:String,date:String,person:String,category:String,tasks:List<Task>):Int{
+        var count=0
+        change{library->
+            val old=library.documents.firstOrNull{it.id==id} ?: error("Документ больше недоступен")
+            val accepted=library.tasks.map{if(it.documentId==id)it.copy(person=person)else it}.toMutableList()
+            tasks.forEach{n->
+                val duplicate=accepted.any{it.documentId==id && (n.suggestionId!=null && it.suggestionId==n.suggestionId || it.evidence==n.evidence && it.title==n.title)}
+                if(!duplicate){accepted+=n.copy(documentId=id,person=person);count++}
+            }
+            library.copy(documents=library.documents.map{d->if(d.id==id)d.copy(name=title,date=date,person=person,category=category,reviewed=true,groupId=if(old.person==person)d.groupId else null)else d},tasks=accepted).cleanGroups()
+        }
+        state.value.tasks.filter{it.documentId==id}.forEach{Reminders.schedule(context,it)}
+        return count
+    }
+    suspend fun saveGroup(id:String?,name:String,person:String,date:String,documentIds:Set<String>){
+        require(name.isNotBlank() && documentIds.isNotEmpty()){"Укажите название и выберите документы"}
+        require(validDate(date)){"Проверьте дату обследования"}
+        change{library->
+            require(documentIds.all{docId->library.documents.any{it.id==docId && it.person==person}}){"В обследовании должны быть документы одного человека"}
+            require(id==null || library.groups.any{it.id==id && it.person==person}){"Обследование больше недоступно"}
+            val group=ExamGroup(id=id ?: UUID.randomUUID().toString(),name=name.trim(),person=person,date=date)
+            library.copy(groups=library.groups.filterNot{it.id==group.id}+group,documents=library.documents.map{d->when{
+                d.id in documentIds->d.copy(groupId=group.id)
+                d.groupId==group.id->d.copy(groupId=null)
+                else->d
+            }}).cleanGroups()
+        }
+    }
+    suspend fun ungroup(id:String){change{library->library.copy(documents=library.documents.map{if(it.id==id)it.copy(groupId=null)else it}).cleanGroups()}}
+
+}
+class AlivaApplication:Application(){
+    val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
+    val store by lazy{Store(this)}
+    override fun onCreate(){super.onCreate();Reminders.channel(this);scope.launch{store.load();if(store.ready.value)store.state.value.tasks.forEach{Reminders.schedule(this@AlivaApplication,it)}}}
+}
+fun Context.app()=applicationContext as AlivaApplication

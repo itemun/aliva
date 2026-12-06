@@ -1,0 +1,13 @@
+local.properties
+.gradle/
+.kotlin/
+**/build/
+node_modules/
+.env*
+!.env.example
+*.apk
+*.aab
+*.jks
+*.keystore
+artifacts/
+reference/

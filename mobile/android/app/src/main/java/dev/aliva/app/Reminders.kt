@@ -1,0 +1,55 @@
+package dev.aliva.app
+
+import android.Manifest
+import android.app.*
+import android.content.*
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.launch
+
+object Reminders {
+    const val CHANNEL="aliva-tasks"
+    fun channel(c:Context){c.getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL,"Задачи Aliva",NotificationManager.IMPORTANCE_DEFAULT))}
+    private fun intent(c:Context,id:String)=PendingIntent.getBroadcast(c,0,Intent(c,ReminderReceiver::class.java).setData(Uri.parse("aliva://reminder/$id")).putExtra("id",id),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+    fun cancel(c:Context,id:String){c.getSystemService(AlarmManager::class.java).cancel(intent(c,id));NotificationManagerCompat.from(c).cancel(id,1)}
+    fun precise(c:Context)=Build.VERSION.SDK_INT<31 || c.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+    fun allowed(c:Context)=NotificationManagerCompat.from(c).areNotificationsEnabled()
+    fun schedule(c:Context,t:Task){
+        cancel(c,t.id)
+        if(!t.remind || t.done || t.due==null || t.notifiedAt!=null)return
+        val manager=c.getSystemService(AlarmManager::class.java)
+        // Catch-up once after reboot; completion and delivery are checked against persisted state.
+        val at=maxOf(t.due,System.currentTimeMillis()+1500)
+        try{if(precise(c))manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,intent(c,t.id)) else manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,intent(c,t.id))}
+        catch(e:SecurityException){manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,intent(c,t.id))}
+    }
+}
+class ReminderReceiver:BroadcastReceiver(){
+    override fun onReceive(c:Context,intent:Intent){
+        val id=intent.getStringExtra("id") ?: return
+        val pending=goAsync()
+        c.app().scope.launch { try {
+            c.app().store.load()
+            val t=c.app().store.state.value.tasks.firstOrNull{it.id==id} ?: return@launch
+            if(t.done || !t.remind || t.notifiedAt!=null || t.due==null)return@launch
+            if(t.due>System.currentTimeMillis()+1000){Reminders.schedule(c,t);return@launch}
+            if(!Reminders.allowed(c))return@launch
+            val open=PendingIntent.getActivity(c,0,Intent(c,MainActivity::class.java).setData(Uri.parse("aliva://task/$id")).putExtra("taskId",id),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val n=NotificationCompat.Builder(c,Reminders.CHANNEL).setSmallIcon(R.drawable.ic_aliva).setContentTitle("Aliva · напоминание").setContentText("У Вас есть запланированная задача").setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true).build()
+            if(Build.VERSION.SDK_INT<33 || ContextCompat.checkSelfPermission(c,Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED){
+                NotificationManagerCompat.from(c).notify(id,1,n)
+                c.app().store.change{it.copy(tasks=it.tasks.map{x->if(x.id==id)x.copy(notifiedAt=System.currentTimeMillis())else x})}
+            }
+        }finally{pending.finish()} }
+    }
+}
+class RestoreReminders:BroadcastReceiver(){
+    override fun onReceive(c:Context,intent:Intent){
+        if(intent.action !in setOf(Intent.ACTION_BOOT_COMPLETED,Intent.ACTION_MY_PACKAGE_REPLACED,Intent.ACTION_TIME_CHANGED,Intent.ACTION_TIMEZONE_CHANGED,AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED))return
+        val pending=goAsync();c.app().scope.launch{try{c.app().store.load();c.app().store.state.value.tasks.forEach{Reminders.schedule(c,it)}}finally{pending.finish()}}
+    }
+}

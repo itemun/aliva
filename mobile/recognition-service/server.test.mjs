@@ -1,0 +1,49 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createServer,recognize,validateResult,validateInput} from './server.mjs';
+const image='data:image/jpeg;base64,/9j/2Q==';
+const legacyResult={title:'Заключение',date:'2026-12-04',category:'Заключение',summary:'Повторный приём.',text:'Рекомендован повторный приём через 2 недели.',tasks:[{title:'Повторный приём',date:null,evidence:'повторный приём через 2 недели'}]};
+const raw={...legacyResult,pages:[{page:1,text:legacyResult.text,status:'ok'}],tasks:legacyResult.tasks.map(t=>({...t,sourcePage:1}))};
+const result=validateResult(raw,1);
+test('rejects invented evidence, malformed dates and invalid images',()=>{
+ assert.throws(()=>validateResult({...result,date:'2026-02-30'}));
+ assert.throws(()=>validateResult({...result,tasks:[{...result.tasks[0],evidence:'Сдать другой анализ'}]}));
+ assert.throws(()=>validateInput({images:['https://example.com/image.jpg']}));
+ assert.throws(()=>validateInput({images:['data:image/jpeg;base64,YWJj']}));
+ assert.throws(()=>validateInput({images:Array(11).fill(image)}));
+ assert.deepEqual(validateResult(result),result);
+});
+test('only sends images to configured provider, no storage request, validates structured response',async()=>{
+ const actual=await recognize([image],{base:'https://example.test/v1',key:'test-provider-key',model:'test-vision'},async(url,request)=>{
+  assert.equal(url,'https://example.test/v1/chat/completions');
+  const body=JSON.parse(request.body);assert.equal(body.store,false);assert.equal(body.response_format.json_schema.strict,true);assert.equal(body.messages[1].content[1].image_url.url,image);
+  return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify(result)}}]})};
+ });assert.deepEqual(actual,result);
+ await assert.rejects(()=>recognize([image],{base:'https://example.test',key:'x',model:'x'},async()=>({ok:true,json:async()=>({choices:[{finish_reason:'length',message:{content:'{}'}}]})})));
+});
+test('relay enforces authentication, input validation, and handles provider failures without leaking them',async(t)=>{
+ let calls=0;let fail=false;
+ const token='test-access-token-32-characters-long';
+ const server=createServer({accessToken:token,recognizer:async()=>{calls++;if(fail)throw new Error('secret provider message');return result;}});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>server.close());
+ const url=`http://127.0.0.1:${server.address().port}/v1/recognize`;
+ const statusUrl=`http://127.0.0.1:${server.address().port}/v1/status`;
+ assert.equal((await fetch(statusUrl)).status,401);
+ const status=await fetch(statusUrl,{headers:{Authorization:`Bearer ${token}`}});
+ assert.equal(status.status,200);assert.deepEqual(await status.json(),{status:'ok'});assert.equal(calls,0);
+ const request=(body,auth=token)=>fetch(url,{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ assert.equal((await request({images:[image]},'wrong')).status,401);assert.equal(calls,0);
+ assert.equal((await request({images:[]})).status,400);assert.equal(calls,0);
+ const response=await request({images:[image]});assert.equal(response.status,200);assert.deepEqual(await response.json(),result);
+ fail=true;const bad=await request({images:[image]});assert.equal(bad.status,502);assert.deepEqual(await bad.json(),{error:'recognition_failed'});
+});
+
+test('requires every page, preserves partial results and checks evidence on its source page',()=>{
+ const two={...raw,pages:[{page:1,text:raw.pages[0].text,status:'ok'},{page:2,text:'[неразборчиво]',status:'unreadable'}]};
+ const valid=validateResult(two,2);assert.equal(valid.pages.length,2);assert.equal(valid.pages[1].status,'unreadable');assert.equal(valid.tasks[0].sourcePage,1);
+ assert.throws(()=>validateResult(raw,2));
+ assert.throws(()=>validateResult({...two,pages:[two.pages[0],two.pages[0]]},2));
+ assert.throws(()=>validateResult({...two,tasks:[{...two.tasks[0],sourcePage:2}]},2));
+ assert.deepEqual(validateResult(legacyResult),legacyResult);
+ const repeated=validateResult({...raw,tasks:[raw.tasks[0],raw.tasks[0]]},1);assert.equal(repeated.tasks.length,1);
+});

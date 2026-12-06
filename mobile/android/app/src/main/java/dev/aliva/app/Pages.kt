@@ -1,0 +1,156 @@
+package dev.aliva.app
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.*
+import java.io.File
+
+fun Document.pageDocument(page:DocumentPage)=copy(filename=page.filename,mime=page.mime,hash=page.hash,pages=emptyList())
+fun Document.stale()=extraction!=null && revision!=recognizedRevision
+
+@Composable fun PageEditor(d:Document,people:List<String>,busy:Boolean,onBack:()->Unit,onPhoto:(String?)->Unit,onFiles:()->Unit,onOpen:(Int)->Unit,onMove:(String,Int)->Unit,onRemove:(String)->Unit,onSave:(String,String,Boolean)->Unit,onDelete:()->Unit){
+    val c=LocalContext.current
+    var pages by remember(d.id,d.revision){mutableStateOf(d.pages)}
+    LaunchedEffect(d.id,d.revision){pages=withContext(Dispatchers.IO){runCatching{c.app().store.pages(d)}.getOrDefault(d.pages)}}
+    var person by rememberSaveable(d.id){mutableStateOf(d.person)}
+    var name by rememberSaveable(d.id){mutableStateOf(d.name)}
+    var remove by remember{mutableStateOf<String?>(null)}
+    BackLink(onBack)
+    Heading(if(d.draft)"Страницы документа" else "Изменить страницы","${pages.size} из 10 · страницы сохраняются на телефоне")
+    if(d.draft){Field(name,"Название документа"){name=it};PersonControl(person,people){person=it}}else Caption("Документ: ${d.displayName()} · ${d.person}")
+    if(pages.isEmpty())Caption("Сфотографируйте первую страницу или выберите фото и PDF.")
+    pages.forEachIndexed{i,p->Panel{
+        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(16.dp)){
+            DocumentPreview(d.pageDocument(p),Modifier.width(80.dp).height(112.dp),pageIndex=p.pdfIndex){onOpen(i)}
+            Column(Modifier.weight(1f)){
+                Text("Страница ${i+1}",style=MaterialTheme.typography.titleMedium)
+                TextButton({onOpen(i)}){Text("Посмотреть")}
+                TextButton({onPhoto(p.id)},enabled=!busy){Text("Переснять")}
+            }
+        }
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+            IconButton({onMove(p.id,-1)},enabled=!busy && i>0){Icon(Icons.Outlined.ArrowUpward,"Страницу ${i+1} выше")}
+            IconButton({onMove(p.id,1)},enabled=!busy && i<pages.lastIndex){Icon(Icons.Outlined.ArrowDownward,"Страницу ${i+1} ниже")}
+            TextButton({remove=p.id},enabled=!busy && (d.draft || pages.size>1)){Text("Удалить страницу")}
+        }
+    }}
+    if(pages.size<10){
+        OutlinedButton({onPhoto(null)},Modifier.fillMaxWidth(),enabled=!busy){Icon(Icons.Outlined.PhotoCamera,null);Spacer(Modifier.width(8.dp));Text("Добавить фото")}
+        OutlinedButton(onFiles,Modifier.fillMaxWidth(),enabled=!busy){Text("Добавить из файлов")}
+    }
+    if(d.stale())Caption("Страницы изменились. Обновите распознавание; созданные задачи сохранятся.")
+    Primary(if(d.extraction==null)"Сохранить и распознать" else "Обновить распознавание",!busy && pages.isNotEmpty()){onSave(person,name,true)}
+    OutlinedButton({onSave(person,name,false)},Modifier.fillMaxWidth(),enabled=!busy && pages.isNotEmpty()){Text(if(d.draft)"Только сохранить" else "Готово")}
+    if(d.draft){Caption("Можно выйти и продолжить позже — черновик уже сохранён.");TextButton(onDelete,enabled=!busy){Text("Удалить черновик")}}
+    remove?.let{id->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить страницу?")},text={Text("Остальные страницы и задачи сохранятся.")},confirmButton={TextButton({remove=null;onRemove(id)}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
+}
+
+@Composable fun CapturePages(d:Document,replaceId:String?,onDone:()->Unit,onSaved:()->Unit,onError:(String)->Unit){
+    val c=LocalContext.current;val lifecycle=LocalLifecycleOwner.current;val scope=rememberCoroutineScope()
+    var permitted by remember{mutableStateOf(ContextCompat.checkSelfPermission(c,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)}
+    val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){permitted=it}
+    var saving by remember{mutableStateOf(false)};var cameraReady by remember{mutableStateOf(false)};var failure by remember{mutableStateOf<String?>(null)}
+    val capture=remember{ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()}
+    val preview=remember{PreviewView(c).apply{implementationMode=PreviewView.ImplementationMode.COMPATIBLE;scaleType=PreviewView.ScaleType.FIT_CENTER}}
+    BackHandler(enabled=!saving){onDone()}
+    LaunchedEffect(Unit){if(!permitted)permission.launch(Manifest.permission.CAMERA)}
+    DisposableEffect(permitted){
+        var provider:ProcessCameraProvider?=null;var disposed=false
+        if(permitted){val future=ProcessCameraProvider.getInstance(c);future.addListener({if(!disposed)try{
+            provider=future.get();val live=Preview.Builder().build().also{it.setSurfaceProvider(preview.surfaceProvider)}
+            val camera=provider!!.bindToLifecycle(lifecycle,CameraSelector.DEFAULT_BACK_CAMERA,live,capture)
+            preview.setOnTouchListener{_,event->if(event.action==android.view.MotionEvent.ACTION_UP){val point=preview.meteringPointFactory.createPoint(event.x,event.y);camera.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build());preview.performClick()};true}
+            cameraReady=true
+        }catch(e:Exception){failure="Камера недоступна. Можно добавить фото из файлов."}},ContextCompat.getMainExecutor(c))}
+        onDispose{disposed=true;provider?.unbindAll()}
+    }
+    Surface(Modifier.fillMaxSize(),color=Cream){Column(Modifier.fillMaxSize().safeDrawingPadding().padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text(if(replaceId==null)"Страниц: ${d.pages.size}" else "Переснять страницу",style=MaterialTheme.typography.titleMedium);TextButton(onDone,enabled=!saving){Text("Готово")}}
+        if(permitted && failure==null)AndroidView(factory={preview},modifier=Modifier.fillMaxWidth().weight(1f))else Box(Modifier.weight(1f),contentAlignment=Alignment.Center){Column{Text(failure ?: "Разрешите камеру для съёмки страниц");TextButton({permission.launch(Manifest.permission.CAMERA)}){Text("Разрешить камеру")}}}
+        if(saving)Caption("Сохраняем страницу…")else Caption("Каждый снимок сохраняется. Завершите съёмку кнопкой «Готово».")
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceEvenly){
+            d.pages.lastOrNull()?.let{p->DocumentPreview(d.pageDocument(p),Modifier.width(48.dp).height(64.dp),pageIndex=p.pdfIndex){if(!saving)onDone()}} ?: Spacer(Modifier.width(48.dp))
+            Button(onClick={
+                saving=true;capture.targetRotation=preview.display?.rotation ?: 0
+                val file=File(c.cacheDir,"camera/${java.util.UUID.randomUUID()}.jpg").apply{parentFile!!.mkdirs()}
+                capture.takePicture(ImageCapture.OutputFileOptions.Builder(file).build(),ContextCompat.getMainExecutor(c),object:ImageCapture.OnImageSavedCallback{
+                    override fun onImageSaved(result:ImageCapture.OutputFileResults){scope.launch{
+                        try{c.app().store.addPages(d.id,FileProvider.getUriForFile(c,"${c.packageName}.files",file),replaceId);onSaved();if(replaceId!=null)onDone()}
+                        catch(e:Exception){onError(e.message ?: "Не удалось сохранить снимок")}
+                        finally{file.delete();saving=false}
+                    }}
+                    override fun onError(e:ImageCaptureException){file.delete();saving=false;failure="Не удалось сделать снимок. Попробуйте открыть камеру снова."}
+                })
+            },enabled=cameraReady && !saving && (d.pages.size<10 || replaceId!=null),shape=CircleShape,modifier=Modifier.size(88.dp)){Icon(Icons.Outlined.PhotoCamera,"Сфотографировать страницу",Modifier.size(32.dp))}
+            Spacer(Modifier.width(48.dp))
+        }
+        if(d.pages.size>=10 && replaceId==null)Caption("Добавлено 10 страниц. Нажмите «Готово».")
+    }}
+}
+
+@Composable fun PagesViewer(d:Document,start:Int,onClose:()->Unit){
+    val c=LocalContext.current
+    var pages by remember(d.id,d.revision){mutableStateOf(d.pages)}
+    var index by rememberSaveable(d.id){mutableStateOf(start)}
+    var bitmap by remember{mutableStateOf<Bitmap?>(null)};var failure by remember{mutableStateOf<String?>(null)}
+    var zoom by remember(index){mutableStateOf(1f)};var x by remember(index){mutableStateOf(0f)};var y by remember(index){mutableStateOf(0f)}
+    LaunchedEffect(d.id,d.revision){try{pages=withContext(Dispatchers.IO){c.app().store.pages(d)}}catch(e:Exception){failure="Не удалось открыть оригинал"}}
+    LaunchedEffect(pages,index){if(pages.isEmpty())return@LaunchedEffect;bitmap=null;failure=null;pages.getOrNull(index)?.let{p->
+        bitmap=withContext(Dispatchers.IO){runCatching{
+            val file=c.app().store.original(d.pageDocument(p))
+            if(p.mime=="application/pdf")ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
+                val scale=2200f/maxOf(page.width,page.height);Bitmap.createBitmap((page.width*scale).toInt().coerceAtLeast(1),(page.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.ARGB_8888).also{it.eraseColor(android.graphics.Color.WHITE);page.render(it,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)}
+            }}}
+            else if(android.os.Build.VERSION.SDK_INT>=28)ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)){decoder,info,_->val scale=minOf(1f,2200f/maxOf(info.size.width,info.size.height));decoder.setTargetSize((info.size.width*scale).toInt().coerceAtLeast(1),(info.size.height*scale).toInt().coerceAtLeast(1));decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE}
+            else decodePageBitmap(file)
+        }.getOrNull()}
+        if(bitmap==null)failure="Не удалось прочитать страницу ${index+1}"
+    }}
+    Dialog(onDismissRequest=onClose,properties=DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)){
+        Surface(Modifier.fillMaxSize(),color=Cream){Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp).padding(bottom=48.dp)){
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text("Страница ${index+1} из ${pages.size}",Modifier.weight(1f));IconButton({pages.getOrNull(index)?.let{p->openOriginal(c,d.pageDocument(p),false){android.widget.Toast.makeText(c,it,android.widget.Toast.LENGTH_LONG).show()}}}){Icon(Icons.Outlined.OpenInNew,"Открыть исходный файл")};IconButton(onClose){Icon(Icons.Outlined.Close,"Закрыть просмотр")}}
+            Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().pointerInput(index){detectTransformGestures{_,pan,scale,_->zoom=(zoom*scale).coerceIn(1f,5f);x=if(zoom==1f)0f else (x+pan.x).coerceIn(-size.width*zoom,size.width*zoom);y=if(zoom==1f)0f else (y+pan.y).coerceIn(-size.height*zoom,size.height*zoom)}},contentAlignment=Alignment.Center){
+                bitmap?.let{Image(it.asImageBitmap(),"Страница ${index+1}",Modifier.fillMaxSize().graphicsLayer(scaleX=zoom,scaleY=zoom,translationX=x,translationY=y))}
+                if(failure!=null)Text(failure!!)else if(bitmap==null)CircularProgressIndicator()
+            }
+            Caption("Разведите пальцы, чтобы увеличить")
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+                IconButton({index--},enabled=index>0){Icon(Icons.Outlined.ChevronLeft,"Предыдущая страница")}
+                TextButton({zoom=1f;x=0f;y=0f}){Text("Сбросить масштаб")}
+                IconButton({index++},enabled=index<pages.lastIndex){Icon(Icons.Outlined.ChevronRight,"Следующая страница")}
+            }
+        }}
+    }
+}

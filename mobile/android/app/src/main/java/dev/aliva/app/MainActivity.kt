@@ -10,6 +10,8 @@ import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.shape.*
@@ -94,14 +96,15 @@ class MainActivity:ComponentActivity(){
     var review by rememberSaveable{mutableStateOf(initial=="review" || initial=="review-tasks")}
     var settings by rememberSaveable{mutableStateOf(false)};var taskEditor by remember{mutableStateOf<Task?>(if(initial=="task")Task(title="Записаться на повторный приём",due=isoMillis("2026-12-18"),remind=true,documentId="demo-doc")else null)}
     var busy by remember{mutableStateOf(false)};var error by remember{mutableStateOf<String?>(null)}
-    var recognizingId by remember{mutableStateOf<String?>(null)}
+    val recognizingId=library.documents.firstOrNull{it.ocrBusy()}?.id
     var person by rememberSaveable{mutableStateOf("Я")};var cloudConfirm by remember{mutableStateOf<Document?>(null)}
     var remove by remember{mutableStateOf<Document?>(null)}
-    var grouping by remember{mutableStateOf(false)};var notice by remember{mutableStateOf<String?>(null)}
+    var grouping by remember{mutableStateOf(false)};var resultLink by remember{mutableStateOf(false)};var notice by remember{mutableStateOf<String?>(null)}
     var editingPages by rememberSaveable{mutableStateOf(false)}
     var capturing by rememberSaveable{mutableStateOf(false)}
     var replacement by rememberSaveable{mutableStateOf<String?>(null)}
     var pickerTarget by rememberSaveable{mutableStateOf<String?>(null)}
+    var filesHint by rememberSaveable{mutableStateOf<String?>(null)}
     var addMenu by remember{mutableStateOf(false)}
     var viewer by rememberSaveable{mutableStateOf<Int?>(null)}
     val notifications=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ }
@@ -114,7 +117,7 @@ class MainActivity:ComponentActivity(){
             if(failures>0)error="Не добавлено файлов: $failures. $reason. Остальные страницы сохранены."
         }
     }
-    fun chooseFiles(id:String){pickerTarget=id;picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}
+    fun chooseFiles(id:String){filesHint=id}
     fun beginDocument(photo:Boolean){
         addMenu=false;notice=null
         if(demo){documentId="demo-doc";editingPages=true;return}
@@ -130,7 +133,7 @@ class MainActivity:ComponentActivity(){
         Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal=20.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
             Brand()
             if(demo)Text("МАКЕТ",style=MaterialTheme.typography.labelMedium,color=Muted)
-            IconButton(onClick={settings=!settings}){Icon(Icons.Outlined.PersonOutline,"Профиль и настройки",tint=Terra)}
+            if(!review && !editingPages)IconButton(onClick={settings=!settings}){Icon(Icons.Outlined.PersonOutline,"Профиль и настройки",tint=Terra)}
         }
     },bottomBar={if(!settings && !review && !editingPages && taskEditor==null){NavigationBar(containerColor=Paper,tonalElevation=0.dp){
         listOf(Triple("calendar","Календарь",Icons.Outlined.CalendarMonth),Triple("home","Главная",Icons.Outlined.AddCircleOutline),Triple("documents","Документы",Icons.Outlined.FolderOpen)).forEach{(key,title,icon)->
@@ -140,8 +143,8 @@ class MainActivity:ComponentActivity(){
             },label=if(key=="home")null else ({Text(title)}),colors=NavigationBarItemDefaults.colors(indicatorColor=Soft,selectedIconColor=Terra,selectedTextColor=Terra))
         }
     }}}){padding->
-        Column(Modifier.padding(padding).fillMaxSize().imePadding().verticalScroll(pageScroll).padding(horizontal=24.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(22.dp)){
-            if(error!=null)Panel{Text(error!!,color=MaterialTheme.colorScheme.error);TextButton({error=null}){Text("Понятно")}}
+        val libraryVisible=!settings && current==null && tab=="documents"
+        Column(Modifier.padding(padding).fillMaxSize().imePadding().then(if(libraryVisible)Modifier else Modifier.verticalScroll(pageScroll)).padding(horizontal=24.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(22.dp)){
             if(busy && recognizingId==null)Caption("Сохраняем изменения…")
             notice?.let{Panel{Text(it);TextButton({notice=null}){Text("Понятно")}}}
             when{
@@ -153,14 +156,14 @@ class MainActivity:ComponentActivity(){
                     if(demo){preview=preview.copy(documents=preview.documents.map{if(it.id==current.id)it.copy(name=title,date=date,person=p,category=category,reviewed=true)else it},tasks=preview.tasks+tasks);review=false;notice="Документ сохранён"}
                     else runAction{val count=store.confirm(current.id,title,date,p,category,tasks);review=false;notice=if(current.reviewed)"Изменения сохранены" else if(count==0)"Документ сохранён. Рекомендации можно добавить в план позже." else "Документ сохранён. Добавлено задач: $count"}
                 })
-                current!=null->key(current.id){DocumentScreen(current,library,recognizing=recognizingId==current.id,onBack={documentId=null},onOpen={viewer=0},onPages={editingPages=true},onSourcePage={viewer=it-1},onRecognize={if(demo){review=true}else if(recognizingId==null)cloudConfirm=current else error="Другой документ уже распознаётся. Дождитесь результата."},onReview={review=true},onTask={taskEditor=it},onSuggestion={s->taskEditor=library.taskForSuggestion(current.id,s) ?: Task(title=s.title,person=current.person,documentId=current.id,due=isoMillis(s.date.orEmpty()),dateOnly=true,evidence=s.evidence,suggestionId=s.key())},onGroup={grouping=true},onSibling={documentId=it.id;editingPages=it.draft;notice=null},onDelete={remove=current})}
+                current!=null->key(current.id){DocumentScreen(current,library,recognizing=current.ocrBusy(),onCancelRecognition={runAction{RecognitionWork.cancel(c,current)}},onResult={resultLink=true},onBack={documentId=null},onOpen={viewer=0},onPages={editingPages=true},onSourcePage={viewer=it-1},onRecognize={if(demo){review=true}else cloudConfirm=current},onReview={review=true},onTask={taskEditor=it},onSuggestion={s->taskEditor=library.taskForSuggestion(current.id,s) ?: Task(title=s.title,person=current.person,documentId=current.id,due=isoMillis(s.date.orEmpty()),dateOnly=true,evidence=s.evidence,suggestionId=s.key())},onGroup={grouping=true},onSibling={documentId=it.id;editingPages=it.draft;notice=null},onDelete={remove=current})}
                 tab=="home"->HomeScreen(library,onPhoto={beginDocument(true)},onFile={beginDocument(false)},onTask={taskEditor=Task(title="",person="Я",dateOnly=true)},onNext={taskEditor=it},onPlan={tab="calendar"},onOpen={documentId=it.id;tab="documents";editingPages=it.draft;review=false;notice=null})
                 tab=="documents"->DocumentsScreen(library.documents,groups=library.groups,recognizingId=recognizingId,onAdd={addMenu=true},onOpen={documentId=it.id;review=false;editingPages=it.draft;notice=null})
-                else->CalendarScreen(library.tasks,onAdd={taskEditor=Task(title="",person=person,dateOnly=true)},onEdit={taskEditor=it},onToggle={t->if(!demo)runAction{store.saveTask(t.copy(done=!t.done))}})
+                else->CalendarScreen(library.tasks,onAdd={day->taskEditor=Task(title="",person=person,due=day?.let{isoMillis(it.toString())},dateOnly=true)},onEdit={taskEditor=it},onToggle={t->if(!demo)runAction{store.saveTask(t.copy(done=!t.done))}})
             }
         }
     }
-    if(taskEditor!=null)TaskSheet(taskEditor!!,library.documents,existing=library.tasks.any{it.id==taskEditor!!.id},people=library.documents.map{it.person}+library.tasks.map{it.person},onDismiss={taskEditor=null},onSave={task->
+    if(taskEditor!=null)TaskSheet(taskEditor!!,library.documents,onResultOpen={doc->taskEditor=null;documentId=doc.id;tab="documents";review=false;editingPages=false},existing=library.tasks.any{it.id==taskEditor!!.id},people=library.documents.map{it.person}+library.tasks.map{it.person},onDismiss={taskEditor=null},onSave={task->
         if(demo){preview=preview.copy(tasks=preview.tasks.filterNot{it.id==task.id}+task);taskEditor=null;if(documentId==null)tab="calendar"}else runAction{store.saveTask(task);taskEditor=null;review=false;if(documentId==null)tab="calendar";if(task.remind && Build.VERSION.SDK_INT>=33)notifications.launch(Manifest.permission.POST_NOTIFICATIONS)}
     },onDelete={task->if(demo){preview=preview.copy(tasks=preview.tasks.filterNot{it.id==task.id});taskEditor=null}else runAction{store.deleteTask(task);taskEditor=null}})
     if(grouping && current!=null)DocumentGroupDialog(current,library,onDismiss={grouping=false},onSave={id,name,date,ids->
@@ -169,11 +172,19 @@ class MainActivity:ComponentActivity(){
     },onRemove={if(demo){preview=preview.copy(documents=preview.documents.map{if(it.id==current.id)it.copy(groupId=null)else it});grouping=false}else runAction{store.ungroup(current.id);grouping=false}})
     if(addMenu)AlertDialog(onDismissRequest={addMenu=false},title={Text("Добавить документ")},text={Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
         Primary("Сделать фото"){beginDocument(true)}
-        OutlinedButton({beginDocument(false)},Modifier.fillMaxWidth()){Text("Выбрать фото или PDF")}
+        Caption("Добавьте страницы одного документа. Самостоятельные заключения сохраняйте отдельно; затем их можно объединить в обследование.")
+        OutlinedButton({beginDocument(false)},Modifier.fillMaxWidth()){Text("Выбрать страницы: фото или PDF")}
     }},confirmButton={TextButton({addMenu=false}){Text("Отмена")}})
+    filesHint?.let{id->AlertDialog(onDismissRequest={filesHint=null},title={Text("Страницы одного документа")},text={Text("Выберите фото или PDF одного заключения — они сохранятся одной карточкой. Для самостоятельных исследований создавайте отдельные документы.")},confirmButton={TextButton({filesHint=null;pickerTarget=id;picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}){Text("Выбрать страницы")}},dismissButton={TextButton({filesHint=null}){Text("Отмена")}})}
     if(viewer!=null && current!=null)PagesViewer(current,viewer!!){viewer=null}
-    cloudConfirm?.let{doc->AlertDialog(onDismissRequest={cloudConfirm=null},title={Text("Распознать документ?")},text={Text("Страницы этого документа будут отправлены облачному сервису распознавания. Оригинал останется на телефоне. Проверьте результат перед сохранением задач.")},confirmButton={TextButton({cloudConfirm=null;if(recognizingId==null){recognizingId=doc.id;runAction{try{val result=Recognition(c).recognize(doc);store.saveExtraction(doc.id,result,doc.revision)}finally{recognizingId=null}}}}){Text("Распознать")}},dismissButton={TextButton({cloudConfirm=null}){Text("Отмена")}})}
-    remove?.let{doc->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить документ?")},text={Text("Оригинал и распознанные данные будут удалены с телефона. Связанные задачи останутся без вложения.")},confirmButton={TextButton({remove=null;if(demo)documentId=null else runAction{store.deleteDocument(doc);documentId=null;editingPages=false}}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
+    cloudConfirm?.let{doc->AlertDialog(onDismissRequest={cloudConfirm=null},title={Text("Распознать документ?")},text={Text("Страницы этого документа будут отправлены облачному сервису распознавания. Оригинал останется на телефоне. Проверьте результат перед сохранением задач.")},confirmButton={TextButton({cloudConfirm=null;runAction{RecognitionWork.enqueue(c,doc)}}){Text("Распознать")}},dismissButton={TextButton({cloudConfirm=null}){Text("Отмена")}})}
+    remove?.let{doc->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить документ?")},text={Text("Оригинал и распознанные данные будут удалены с телефона. Связанные задачи останутся без вложения.")},confirmButton={TextButton({remove=null;if(demo)documentId=null else runAction{RecognitionWork.cancel(c,doc);store.deleteDocument(doc);documentId=null;editingPages=false}}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
+    if(resultLink && current!=null)ResultTaskSheet(current,library.tasks,onDismiss={resultLink=false},onSave={id,complete->
+        if(demo){preview=preview.copy(documents=preview.documents.map{if(it.id==current.id)it.copy(resultForTaskId=id)else it},tasks=preview.tasks.map{if(it.id==id && complete)it.copy(done=true)else it});resultLink=false}
+        else runAction{store.linkResult(current.id,id,complete);resultLink=false;notice="Связь с задачей сохранена"}
+    })
+    error?.let{message->AlertDialog(onDismissRequest={error=null},title={Text("Не удалось выполнить действие")},text={Text(message)},confirmButton={TextButton({error=null}){Text("Понятно")}})}
+
 }
 
 @Composable fun HomeScreen(library:Library,onPhoto:()->Unit,onFile:()->Unit,onTask:()->Unit,onNext:(Task)->Unit,onPlan:()->Unit,onOpen:(Document)->Unit){
@@ -181,7 +192,12 @@ class MainActivity:ComponentActivity(){
         Text("Забота о себе",style=MaterialTheme.typography.headlineMedium)
         Text("шаг за шагом",fontFamily=Editorial,fontStyle=FontStyle.Italic,fontSize=34.sp,lineHeight=36.sp,color=Terra)
     }
-    val next=library.tasks.filter{!it.done}.minByOrNull{it.due ?: Long.MAX_VALUE}
+    val open=library.tasks.filter{!it.done}
+    val now=System.currentTimeMillis();val today=LocalDate.now()
+    fun overdue(t:Task)=t.due?.let{if(t.dateOnly)Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()<today else it<now} ?: false
+    val late=open.filter{overdue(it)}.minByOrNull{it.due!!}
+    val next=open.filter{it.due!=null && !overdue(it)}.minByOrNull{it.due!!}
+    val unplanned=open.firstOrNull{it.due==null}
     val draftDoc=library.documents.lastOrNull{it.draft} ?: library.documents.lastOrNull{!it.reviewed && it.extraction!=null}
     Caption("Сохраните документ — Aliva поможет спланировать следующий шаг.")
     Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){
@@ -205,16 +221,20 @@ class MainActivity:ComponentActivity(){
         }
     }
     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)){Icon(Icons.Outlined.PhoneAndroid,null,Modifier.size(16.dp),tint=Muted);Text("Документы хранятся на этом телефоне",style=MaterialTheme.typography.bodySmall,color=Muted)}
-    if(next!=null)Panel{
-        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Eyebrow(if(next.due==null)"Ещё не запланировано" else "Следующий шаг")}
-        Column(Modifier.fillMaxWidth().clickable{onNext(next)}){Text(next.title,style=MaterialTheme.typography.titleMedium,maxLines=2,overflow=TextOverflow.Ellipsis);Caption("${next.person} · ${next.whenText()}")}
-        TextButton(onPlan){Text("Все задачи")}
+    if(open.isNotEmpty())Panel{
+        listOf("Просрочено" to late,"Ближайшее" to next,"Нужно запланировать" to unplanned).forEach{(label,task)->if(task!=null){
+            Column(Modifier.fillMaxWidth().clickable{onNext(task)}.padding(vertical=8.dp)){
+                Eyebrow(label);Text(task.title,style=MaterialTheme.typography.titleMedium,maxLines=2,overflow=TextOverflow.Ellipsis);Caption("${task.person} · ${task.whenText()}")
+            }
+        }}
+        TextButton(onPlan){Text("Все задачи · ${open.size}")}
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable fun DocumentsScreen(documents:List<Document>,groups:List<ExamGroup> = emptyList(),recognizingId:String?=null,onAdd:()->Unit,onOpen:(Document)->Unit){
-    Heading("Документы","Ваша история — в одном месте")
+@Composable fun ColumnScope.DocumentsScreen(documents:List<Document>,groups:List<ExamGroup> = emptyList(),recognizingId:String?=null,onAdd:()->Unit,onOpen:(Document)->Unit){
+    Text("Документы",style=MaterialTheme.typography.headlineMedium)
+    Primary("Добавить документ",onClick=onAdd)
     var search by rememberSaveable{mutableStateOf("")};var filter by rememberSaveable{mutableStateOf("Все")}
     OutlinedTextField(search,{search=it},placeholder={Text("Найти документ")},leadingIcon={Icon(Icons.Outlined.Search,null)},singleLine=true,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(28.dp))
     val people=documents.map{it.person}.distinct()
@@ -226,8 +246,12 @@ class MainActivity:ComponentActivity(){
     }
     LaunchedEffect(filter){if(groups.none{it.id==groupFilter && (filter=="Все" || it.person==filter)})groupFilter=null}
     val items=documents.filter{(groupFilter==null || it.groupId==groupFilter) && (filter=="Все" || filter==it.person) && (it.displayName()+" "+it.category+" "+it.extraction?.text.orEmpty()).contains(search,true)}.sortedByDescending{it.displayDate().ifBlank{Instant.ofEpochMilli(it.created).atZone(ZoneId.systemDefault()).toLocalDate().toString()}}
-    if(items.isEmpty())Panel{Icon(Icons.Outlined.FolderOpen,null,tint=Terra);Text("Здесь будут Ваши документы");Caption("Добавьте фотографию или PDF. Оригиналы доступны без интернета.")}
-    items.forEach{d->Panel(Modifier.clickable{onOpen(d)}){
+    LazyColumn(Modifier.fillMaxWidth().weight(1f),verticalArrangement=Arrangement.spacedBy(14.dp)){
+    if(items.isEmpty())item{Panel{
+        if(documents.isEmpty()){Text("Здесь будут Ваши документы");Caption("Добавьте страницы одного документа: фото или PDF.")}
+        else{Text("Ничего не найдено");Caption("Измените запрос или сбросьте фильтры.");TextButton({search="";filter="Все";groupFilter=null}){Text("Сбросить поиск и фильтры")}}
+    }}
+    items(items,key={it.id}){d->Panel(Modifier.clickable{onOpen(d)}){
         Row(horizontalArrangement=Arrangement.spacedBy(12.dp),verticalAlignment=Alignment.CenterVertically){
             DocumentPreview(d,Modifier.size(56.dp),pageIndex=d.pages.firstOrNull()?.pdfIndex ?: 0){onOpen(d)}
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(5.dp)){
@@ -239,15 +263,15 @@ class MainActivity:ComponentActivity(){
             groups.firstOrNull{it.id==d.groupId}?.let{Tag(it.name)}
             if(d.pages.isNotEmpty())Tag("Страниц: ${d.pages.size}")
             if(d.reviewed && d.category!="Другое")Tag(d.category)
-            Tag(if(d.draft)"Черновик" else if(d.stale())"Страницы изменились" else if(recognizingId==d.id)"Распознаётся…" else if(d.reviewed)"Проверено Вами" else if(d.extraction!=null)"Нужно проверить данные" else "Сохранён · не распознан")
+            Tag(if(d.draft)"Черновик" else if(d.stale())"Страницы изменились" else if(d.ocrBusy())(if(d.ocrState=="queued")"В очереди · ожидает сети" else "Распознаётся…") else if(d.ocrState=="failed")"Распознавание прервано" else if(d.extraction?.pages?.any{it.status!="ok"}==true)"Есть неразборчивые страницы" else if(d.reviewed)"Реквизиты подтверждены" else if(d.extraction!=null)"Нужно проверить данные" else "Сохранён · не распознан")
         }
     }}
-    Primary("Добавить документ",onClick=onAdd)
+    }
 }
 
 @Composable fun Tag(text:String){Surface(color=Soft,shape=RoundedCornerShape(7.dp)){Text(text,Modifier.padding(horizontal=9.dp,vertical=5.dp),style=MaterialTheme.typography.bodySmall,color=Terra)}}
 @Composable fun BackLink(onBack:()->Unit){TextButton(onBack,contentPadding=PaddingValues(0.dp)){Icon(Icons.Outlined.ArrowBack,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text("Назад")}}
-@Composable fun DocumentScreen(d:Document,library:Library,recognizing:Boolean=false,onBack:()->Unit,onOpen:()->Unit,onPages:()->Unit,onSourcePage:(Int)->Unit,onRecognize:()->Unit,onReview:()->Unit,onTask:(Task)->Unit,onSuggestion:(SuggestedTask)->Unit,onGroup:()->Unit,onSibling:(Document)->Unit,onDelete:()->Unit){
+@Composable fun DocumentScreen(d:Document,library:Library,recognizing:Boolean=false,onBack:()->Unit,onOpen:()->Unit,onPages:()->Unit,onSourcePage:(Int)->Unit,onRecognize:()->Unit,onCancelRecognition:()->Unit,onResult:()->Unit,onReview:()->Unit,onTask:(Task)->Unit,onSuggestion:(SuggestedTask)->Unit,onGroup:()->Unit,onSibling:(Document)->Unit,onDelete:()->Unit){
     var menu by remember{mutableStateOf(false)}
     var fullText by rememberSaveable(d.id){mutableStateOf(false)}
     val clipboard=androidx.compose.ui.platform.LocalClipboardManager.current
@@ -256,7 +280,6 @@ class MainActivity:ComponentActivity(){
         BackLink(onBack)
         Box{IconButton({menu=true}){Icon(Icons.Outlined.MoreVert,"Действия с документом",tint=Terra)}
             DropdownMenu(menu,{menu=false}){
-                DropdownMenuItem(text={Text("Изменить страницы")},onClick={menu=false;onPages()},enabled=!recognizing)
                 DropdownMenuItem(text={Text("Документы обследования")},onClick={menu=false;onGroup()},enabled=d.groupId!=null || library.documents.count{it.person==d.person && !it.draft}>1)
                 DropdownMenuItem(text={Text("Удалить документ")},onClick={menu=false;onDelete()},leadingIcon={Icon(Icons.Outlined.DeleteOutline,null)})
             }
@@ -265,17 +288,20 @@ class MainActivity:ComponentActivity(){
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
         Text(d.displayName(),style=MaterialTheme.typography.headlineMedium)
         Caption("${d.person} · ${d.dateLabel()}")
-        if(d.reviewed){Tag(d.category);TextButton(onReview){Icon(Icons.Outlined.Edit,null,Modifier.size(18.dp));Spacer(Modifier.width(6.dp));Text("Редактировать документ")}}
-        else if(d.extraction!=null)Tag("Название и дата ещё не подтверждены")
+        if(d.reviewed || d.metadataConfirmed){Tag(d.category)}
+        TextButton(onReview){Icon(Icons.Outlined.Edit,null,Modifier.size(18.dp));Spacer(Modifier.width(6.dp));Text("Редактировать документ")}
+        if(!d.reviewed && !d.metadataConfirmed && d.extraction!=null)Tag("Название и дата ещё не подтверждены")
     }
     OriginalCard(d,onOpen)
     TextButton(onPages,enabled=!recognizing){Text("Изменить страницы")}
+    if(d.ocrState=="failed")Panel{Text(d.ocrError.ifBlank{"Распознавание прервано. Оригиналы сохранены."});TextButton(onRecognize){Text("Повторить распознавание")}}
     when{
-        recognizing->Panel{Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp);Text("Распознаём документ",style=MaterialTheme.typography.titleMedium)};Caption("Оригинал сохранён. Можно перейти в другой раздел приложения — результат появится здесь.")}
+        recognizing->Panel{Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp);Text(if(d.ocrState=="queued")"Ожидает сети и обработки" else "Распознаём документ",style=MaterialTheme.typography.titleMedium)};Caption("Оригинал сохранён. Можно выйти из приложения — работа продолжится в фоне. При прерывании появится возможность повторить.");TextButton(onCancelRecognition){Text("Остановить распознавание")}}
+        d.ocrState=="failed"->{}
         d.stale()->{Caption("Страницы изменились. Ниже — прежний результат распознавания. Созданные задачи сохранены.");Primary("Обновить распознавание",onClick=onRecognize)}
         d.extraction==null->{Primary("Распознать документ",onClick=onRecognize);Caption("Aliva предложит название, дату и задачи из рекомендаций в документе.")}
         else->{
-            Eyebrow(if(d.reviewed)"Проверено Вами" else "Проверьте распознанные данные")
+            Eyebrow(if(d.reviewed)"Реквизиты подтверждены" else "Проверьте распознанные данные")
             if(d.extraction.summary.isNotBlank())Text(d.extraction.summary,style=MaterialTheme.typography.bodyMedium)
             if(!d.reviewed)Primary("Проверить данные",onClick=onReview)
         }
@@ -315,12 +341,18 @@ class MainActivity:ComponentActivity(){
             }
         }
     }
+    Panel{
+        Eyebrow("Результат задачи")
+        val resultTask=library.tasks.firstOrNull{it.id==d.resultForTaskId}
+        if(resultTask!=null){Text(resultTask.title);TextButton({onTask(resultTask)}){Text("Открыть задачу")};TextButton(onResult){Text("Изменить связь")}}
+        else{Caption("Если это результат запланированного обследования, свяжите его с задачей.");TextButton(onResult){Text("Связать с задачей")}}
+    }
     val group=library.groups.firstOrNull{it.id==d.groupId}
     Panel{
         Eyebrow("Документы обследования")
         if(group==null){
             Caption("Здесь можно связать отдельные документы: например, заключение и анализы.")
-            if(library.documents.count{it.person==d.person && !it.draft}>1)OutlinedButton(onGroup,Modifier.fillMaxWidth()){Text("Объединить документы")}
+            if(library.documents.count{it.person==d.person && !it.draft}>1)OutlinedButton(onGroup,Modifier.fillMaxWidth()){Text("Объединить в обследование")}
             else Caption("Для группы добавьте ещё один документ. Листы этого документа доступны в «Изменить страницы».")
         }
         else{
@@ -336,10 +368,10 @@ class MainActivity:ComponentActivity(){
 
 @Composable fun ReviewScreen(d:Document,people:List<String> = emptyList(),showTasksInitially:Boolean=false,saving:Boolean=false,onBack:()->Unit,onOriginal:()->Unit,onConfirm:(String,String,String,String,List<Task>)->Unit){
     val extracted=d.extraction ?: Extraction()
-    var title by rememberSaveable(d.id){mutableStateOf(if(d.reviewed)d.name else extracted.title.ifBlank{d.name})}
-    var date by rememberSaveable(d.id){mutableStateOf(if(d.reviewed)d.date else extracted.date ?: d.date)}
+    var title by rememberSaveable(d.id){mutableStateOf(if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.name else extracted.title.ifBlank{d.name})}
+    var date by rememberSaveable(d.id){mutableStateOf(if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.date else extracted.date ?: d.date)}
     var person by rememberSaveable(d.id){mutableStateOf(d.person)}
-    var category by rememberSaveable(d.id){mutableStateOf(if(d.reviewed)d.category else extracted.category)}
+    var category by rememberSaveable(d.id){mutableStateOf(if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.category else extracted.category)}
     var step by rememberSaveable(d.id){mutableStateOf(if(showTasksInitially && !d.reviewed)1 else 0)}
     var text by rememberSaveable(d.id){mutableStateOf(false)}
     val selected=remember(d.id){mutableStateMapOf<Int,Boolean>()}
@@ -347,24 +379,38 @@ class MainActivity:ComponentActivity(){
     val dates=remember(d.id){mutableStateMapOf<Int,String>()}
     var editing by rememberSaveable(d.id){mutableStateOf<Int?>(null)}
     var expandedEvidence by rememberSaveable(d.id){mutableStateOf<Int?>(null)}
-    BackLink{if(step==1)step=0 else onBack()}
-    if(!d.reviewed)Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+    val initialTitle=if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.name else extracted.title.ifBlank{d.name}
+    val initialDate=if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.date else extracted.date ?: d.date
+    val initialCategory=if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.category else extracted.category
+    var discard by remember{mutableStateOf(false)}
+    val dirty=title!=initialTitle || date!=initialDate || person!=d.person || category!=initialCategory || selected.values.any{it} || titles.isNotEmpty() || dates.isNotEmpty()
+    fun leave(){if(step==1)step=0 else if(dirty)discard=true else onBack()}
+    BackHandler{leave()}
+    BackLink{leave()}
+    if(discard)AlertDialog(onDismissRequest={discard=false},title={Text("Не сохранять изменения?")},text={Text("Правки документа и выбор задач ещё не сохранены.")},confirmButton={TextButton(onBack){Text("Не сохранять")}},dismissButton={TextButton({discard=false}){Text("Продолжить редактирование")}})
+    if(!d.reviewed && d.extraction!=null)Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
         FilterChip(step==0,{step=0},label={Text("1. Данные")})
         FilterChip(step==1,{if(validDate(date) && title.isNotBlank())step=1},label={Text("2. Задачи")})
     }
     if(step==0){
-        Heading(if(d.reviewed)"Редактировать документ" else "Всё верно?",if(d.reviewed)"Измените название, дату или владельца документа." else "Сверьте распознанные данные с оригиналом.")
+        Heading(if(d.reviewed || d.extraction==null)"Редактировать документ" else "Всё верно?",if(d.reviewed || d.extraction==null)"Измените название, дату или владельца документа." else "Сверьте распознанные данные с оригиналом.")
         OutlinedButton(onOriginal,Modifier.fillMaxWidth()){Icon(Icons.Outlined.Description,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text("Открыть оригинал")}
         Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
             Field(title,"Название документа"){title=it}
             DateControl(date,"Дата исследования"){date=it}
             PersonControl(person,people){person=it}
-            Field(category,"Категория"){category=it}
+            CategoryControl(category){category=it}
+        }
+        if(d.metadataConfirmed && !d.reviewed && d.extraction!=null && (extracted.title!=title || extracted.date.orEmpty()!=date || extracted.category!=category))Panel{
+            Text("Новые предложения распознавания")
+            Caption("${extracted.title} · ${extracted.date?.let{readableDate(it)} ?: "дата не найдена"} · ${extracted.category}")
+            Caption("Ваши реквизиты сохранены. Применяйте предложения только после проверки.")
+            TextButton({title=extracted.title.ifBlank{title};date=extracted.date ?: date;category=extracted.category}){Text("Применить предложенные реквизиты")}
         }
         if(!validDate(date))Text("Проверьте дату: нужен формат ГГГГ-ММ-ДД",color=MaterialTheme.colorScheme.error)
-        TextButton({text=!text}){Text(if(text)"Скрыть распознанный текст" else "Посмотреть распознанный текст")}
+        if(d.extraction!=null)TextButton({text=!text}){Text(if(text)"Скрыть распознанный текст" else "Посмотреть распознанный текст")}
         if(text)Text(extracted.text,style=MaterialTheme.typography.bodyMedium)
-        Primary(if(d.reviewed)"Сохранить изменения" else "Дальше: рекомендации →",!saving && title.isNotBlank() && person.isNotBlank() && validDate(date)){if(d.reviewed)onConfirm(title.trim(),date.trim(),person.trim(),category.trim(),emptyList())else step=1}
+        Primary(if(d.reviewed || d.extraction==null)"Сохранить изменения" else "Дальше: рекомендации →",!saving && title.isNotBlank() && person.isNotBlank() && validDate(date)){if(d.reviewed || d.extraction==null)onConfirm(title.trim(),date.trim(),person.trim(),category.trim(),emptyList())else step=1}
         Caption("Оригинал уже сохранён на телефоне.")
     }else{
         Heading("Что добавим в план?","Выберите задачи, которые хотите добавить. Дату можно указать позже.")
@@ -392,7 +438,7 @@ class MainActivity:ComponentActivity(){
         val datesOk=extracted.tasks.indices.filter{selected[it]==true}.all{validDate(dates[it] ?: extracted.tasks[it].date.orEmpty()) && (titles[it] ?: extracted.tasks[it].title).isNotBlank()}
         if(!datesOk)Text("Проверьте даты и названия выбранных задач",color=MaterialTheme.colorScheme.error)
         val count=selected.count{it.value}
-        Primary(if(count==0)"Сохранить документ" else "Добавить выбранные — $count",datesOk && !saving){
+        Primary(if(count==0)"Сохранить документ" else "Сохранить и добавить выбранные — $count",datesOk && !saving){
             val tasks=extracted.tasks.mapIndexedNotNull{i,t->if(selected[i]==true && !d.reviewed)Task(title=titles[i] ?: t.title,person=person,due=isoMillis(dates[i] ?: t.date.orEmpty()),documentId=d.id,evidence=t.evidence,dateOnly=true,suggestionId=t.key())else null}
             onConfirm(title.trim(),date.trim(),person.trim(),category.trim(),tasks)
         }
@@ -400,9 +446,11 @@ class MainActivity:ComponentActivity(){
     }
 }
 
-@Composable fun CalendarScreen(tasks:List<Task>,onAdd:()->Unit,onEdit:(Task)->Unit,onToggle:(Task)->Unit){
+@Composable fun CalendarScreen(tasks:List<Task>,onAdd:(LocalDate?)->Unit,onEdit:(Task)->Unit,onToggle:(Task)->Unit){
     var month by remember{mutableStateOf(YearMonth.now())};var selected by remember{mutableStateOf<LocalDate?>(null)}
+    val permissions=reminderPermissions()
     Heading("Ваш план","Небольшие шаги, которые не потеряются")
+    TextButton({month=YearMonth.now();selected=LocalDate.now()}){Text("Сегодня")}
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text(month.format(DateTimeFormatter.ofPattern("LLLL yyyy",Ru)).replaceFirstChar{it.uppercase()},style=MaterialTheme.typography.titleMedium);Row{IconButton({month=month.minusMonths(1);selected=null}){Icon(Icons.Outlined.ChevronLeft,"Предыдущий месяц")};IconButton({month=month.plusMonths(1);selected=null}){Icon(Icons.Outlined.ChevronRight,"Следующий месяц")}}}
     Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
         Row{listOf("Пн","Вт","Ср","Чт","Пт","Сб","Вс").forEach{Text(it,Modifier.weight(1f),textAlign=TextAlign.Center,style=MaterialTheme.typography.bodySmall,color=Muted)}}
@@ -412,18 +460,19 @@ class MainActivity:ComponentActivity(){
         }}}
     }
     HorizontalDivider(color=Line)
-    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){Eyebrow(selected?.format(DateTimeFormatter.ofPattern("d MMMM",Ru)) ?: "Ближайшие задачи");TextButton(onAdd){Text("+ Добавить")}}
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){Eyebrow(selected?.format(DateTimeFormatter.ofPattern("d MMMM",Ru)) ?: "Ближайшие задачи");TextButton({onAdd(selected)}){Text("+ Добавить")}}
     val filtered=tasks.filter{selected==null || it.due!=null && Instant.ofEpochMilli(it.due).atZone(ZoneId.systemDefault()).toLocalDate()==selected}.sortedWith(compareBy<Task>{it.done}.thenBy{it.due ?: Long.MAX_VALUE})
     if(filtered.isEmpty())Caption("На этот день задач нет. Добавьте следующую небольшую заботу о себе.")
-    filtered.forEach{t->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){Checkbox(t.done,{onToggle(t)});Column(Modifier.weight(1f).clickable{onEdit(t)}.padding(top=8.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){Text(t.title,style=MaterialTheme.typography.titleMedium,color=if(t.done)Muted else Ink);Caption("${t.person} · ${t.whenText()}");if(t.remind)Text("Напоминание включено",style=MaterialTheme.typography.bodySmall,color=Terra)};IconButton({onEdit(t)}){Icon(Icons.Outlined.ChevronRight,"Открыть задачу",tint=Muted)}}}
+    filtered.forEach{t->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){Checkbox(t.done,{onToggle(t)});Column(Modifier.weight(1f).clickable{onEdit(t)}.padding(top=8.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){Text(t.title,style=MaterialTheme.typography.titleMedium,color=if(t.done)Muted else Ink);Caption("${t.person} · ${t.whenText()}");if(t.remind && !t.done)Text(reminderLabel(t,permissions.first,permissions.second),style=MaterialTheme.typography.bodySmall,color=Terra)};IconButton({onEdit(t)}){Icon(Icons.Outlined.ChevronRight,"Открыть задачу",tint=Muted)}}}
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable fun TaskSheet(task:Task,docs:List<Document>,existing:Boolean=true,people:List<String> = emptyList(),onDismiss:()->Unit,onSave:(Task)->Unit,onDelete:(Task)->Unit){
+@Composable fun TaskSheet(task:Task,docs:List<Document>,existing:Boolean=true,people:List<String> = emptyList(),onDismiss:()->Unit,onSave:(Task)->Unit,onDelete:(Task)->Unit,onResultOpen:(Document)->Unit){
     val c=LocalContext.current
     var title by remember(task.id){mutableStateOf(task.title)};var person by remember(task.id){mutableStateOf(task.person)}
     var due by remember(task.id){mutableStateOf(task.due)};var dateOnly by remember(task.id){mutableStateOf(task.dateOnly || task.due==null)};var remind by remember(task.id){mutableStateOf(task.remind)}
     var timeDialog by remember{mutableStateOf(false)};var enableReminder by remember{mutableStateOf(false)};var discard by remember{mutableStateOf(false)};var deleting by remember{mutableStateOf(false)}
+    var pendingResult by remember{mutableStateOf<Document?>(null)}
     var base by remember(task.id){mutableStateOf(task.documentId)}
     var evidence by remember(task.id){mutableStateOf(task.evidence)}
     var suggestionId by remember(task.id){mutableStateOf(task.suggestionId)}
@@ -432,6 +481,7 @@ class MainActivity:ComponentActivity(){
     val dismiss={if(dirty)discard=true else onDismiss()}
     val dirtyNow by rememberUpdatedState(dirty)
     BackHandler{dismiss()}
+    val permissions=reminderPermissions()
     val notificationPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ }
     ModalBottomSheet(onDismissRequest=dismiss,containerColor=Paper,sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true,confirmValueChange={if(it==SheetValue.Hidden && dirtyNow){discard=true;false}else true})){
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal=24.dp).padding(bottom=32.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
@@ -439,18 +489,25 @@ class MainActivity:ComponentActivity(){
             Field(title,"Что нужно сделать"){title=it}
             PersonControl(person,people){person=it;if(docs.firstOrNull{d->d.id==base}?.person!=person)changeBase(null)}
             DocumentBinding(base,person,docs){changeBase(it)}
+            val results=docs.filter{it.resultForTaskId==task.id}
+            if(results.isNotEmpty())Column{
+                Eyebrow("Результаты задачи")
+                results.forEach{doc->TextButton({if(dirty){pendingResult=doc;discard=true}else onResultOpen(doc)}){Text(doc.displayName())}}
+            }
             if(evidence.isNotBlank())Caption("Рекомендация: «$evidence»")
             OutlinedButton({enableReminder=false;timeDialog=true},Modifier.fillMaxWidth().heightIn(min=52.dp)){
                 Icon(Icons.Outlined.CalendarMonth,null,Modifier.size(20.dp));Spacer(Modifier.width(8.dp))
                 Text(if(due==null)"Выбрать дату и время" else task.copy(due=due,dateOnly=dateOnly).whenText())
             }
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text("Напомнить мне");Switch(remind,{enabled->if(enabled){enableReminder=true;timeDialog=true}else remind=false})}
-            if(remind && !Reminders.allowed(c))TextButton({if(Build.VERSION.SDK_INT>=33)notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) else c.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,c.packageName))}){Text("Разрешить уведомления")}
-            if(remind && !Reminders.precise(c))Column{
+            if(remind && !permissions.first)TextButton({if(Build.VERSION.SDK_INT>=33)notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) else c.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,c.packageName))}){Text("Разрешить уведомления")}
+            if(remind && !permissions.second)Column{
                 Caption("Для напоминания точно в выбранное время нужно разрешение Android.")
                 TextButton({if(Build.VERSION.SDK_INT>=31)c.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:${c.packageName}")))}){Text("Настроить точные напоминания")}
             }
-            val invalid=remind && (due==null || due!!<=System.currentTimeMillis())
+            val reminderChanged=remind && (!task.remind || due!=task.due)
+            val invalid=reminderChanged && (due==null || due!!<=System.currentTimeMillis())
+            if(remind && !reminderChanged && due!=null && due!!<=System.currentTimeMillis())Caption("Это прошедшее напоминание. Правки задачи не отправят его повторно.")
             if(invalid)Text("Для напоминания выберите время в будущем",color=MaterialTheme.colorScheme.error)
             Primary("Сохранить задачу",title.isNotBlank() && person.isNotBlank() && !invalid){onSave(task.copy(title=title.trim(),person=person.trim(),documentId=base,evidence=evidence,suggestionId=suggestionId,due=due,dateOnly=dateOnly,remind=remind,notifiedAt=if(due!=task.due || remind!=task.remind)null else task.notifiedAt))}
             if(existing)TextButton({deleting=true}){Text("Удалить задачу",color=Muted)}
@@ -459,7 +516,7 @@ class MainActivity:ComponentActivity(){
     if(timeDialog)TaskDateTimeDialog(due,dateOnly,requireTime=enableReminder,onDismiss={timeDialog=false},onSelect={value,onlyDate->
         due=value;dateOnly=onlyDate;if(value==null || onlyDate)remind=false else if(enableReminder)remind=true;timeDialog=false
     })
-    if(discard)AlertDialog(onDismissRequest={discard=false},title={Text("Не сохранять изменения?")},text={Text("Вы можете вернуться к редактированию задачи.")},confirmButton={TextButton(onDismiss){Text("Не сохранять")}},dismissButton={TextButton({discard=false}){Text("Продолжить")}})
+    if(discard)AlertDialog(onDismissRequest={discard=false},title={Text("Не сохранять изменения?")},text={Text("Вы можете вернуться к редактированию задачи.")},confirmButton={TextButton({val target=pendingResult;if(target!=null)onResultOpen(target)else onDismiss()}){Text("Не сохранять")}},dismissButton={TextButton({discard=false;pendingResult=null}){Text("Продолжить")}})
     if(deleting)AlertDialog(onDismissRequest={deleting=false},title={Text("Удалить задачу?")},confirmButton={TextButton({onDelete(task)}){Text("Удалить")}},dismissButton={TextButton({deleting=false}){Text("Отмена")}})
 }
 
@@ -468,6 +525,7 @@ class MainActivity:ComponentActivity(){
     val scope=rememberCoroutineScope();var checking by remember{mutableStateOf(false)};var connection by remember{mutableStateOf("")}
     BackLink(onBack);Heading("Ваше пространство")
     Panel{Eyebrow("Хранение");Text("На этом телефоне",style=MaterialTheme.typography.titleMedium);Caption("Без синхронизации и отдельного шифрования архива. При удалении приложения данные удаляются. Оригиналы можно открыть и сохранить через меню просмотра.")}
+    BackupPanel(onError)
     Eyebrow("Распознавание");Caption("Подключение отдельного сервера Aliva. Ключ нейросети хранится на сервере и не входит в приложение.")
     Field(url,"HTTPS-адрес сервера"){url=it;saved=false;connection=""}
     OutlinedTextField(token,{token=it;saved=false;connection=""},label={Text("Код доступа к серверу")},visualTransformation=PasswordVisualTransformation(),singleLine=true,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp))

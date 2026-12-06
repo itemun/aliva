@@ -17,10 +17,11 @@ object Reminders {
     private fun intent(c:Context,id:String)=PendingIntent.getBroadcast(c,0,Intent(c,ReminderReceiver::class.java).setData(Uri.parse("aliva://reminder/$id")).putExtra("id",id),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     fun cancel(c:Context,id:String){c.getSystemService(AlarmManager::class.java).cancel(intent(c,id));NotificationManagerCompat.from(c).cancel(id,1)}
     fun precise(c:Context)=Build.VERSION.SDK_INT<31 || c.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
-    fun allowed(c:Context)=NotificationManagerCompat.from(c).areNotificationsEnabled()
+    fun allowed(c:Context)=NotificationManagerCompat.from(c).areNotificationsEnabled() && c.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL)?.importance!=NotificationManager.IMPORTANCE_NONE
     fun schedule(c:Context,t:Task){
-        cancel(c,t.id)
-        if(!t.remind || t.done || t.due==null || t.notifiedAt!=null)return
+        c.getSystemService(AlarmManager::class.java).cancel(intent(c,t.id))
+        if(!t.remind || t.done || t.due==null){NotificationManagerCompat.from(c).cancel(t.id,1);return}
+        if(t.notifiedAt!=null)return
         val manager=c.getSystemService(AlarmManager::class.java)
         // Catch-up once after reboot; completion and delivery are checked against persisted state.
         val at=maxOf(t.due,System.currentTimeMillis()+1500)

@@ -25,13 +25,13 @@ import java.time.*
 import java.time.format.DateTimeFormatter
 
 fun Document.displayName():String {
-    if(!reviewed && !extraction?.title.isNullOrBlank())return extraction!!.title
+    if(!reviewed && !metadataConfirmed && !extraction?.title.isNullOrBlank())return extraction!!.title
     val raw=name.removeSuffix(".jpg").removeSuffix(".jpeg").removeSuffix(".png").removeSuffix(".pdf")
     return if(raw.matches(Regex("[0-9a-fA-F-]{32,}")) || name.isBlank()) {
         if(mime=="application/pdf")"PDF-документ" else "Фото документа"
     } else name
 }
-fun Document.displayDate():String=if(reviewed)date else extraction?.date?.takeIf{it.isNotBlank()} ?: date
+fun Document.displayDate():String=if(reviewed || metadataConfirmed)date else extraction?.date?.takeIf{it.isNotBlank()} ?: date
 fun readableDate(value:String)=runCatching{LocalDate.parse(value).format(DateTimeFormatter.ofPattern("d MMM yyyy",Ru))}.getOrDefault(value)
 fun Document.dateLabel():String=displayDate().takeIf{it.isNotBlank()}?.let{readableDate(it)}
     ?: "Добавлен ${Instant.ofEpochMilli(created).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM",Ru))}"

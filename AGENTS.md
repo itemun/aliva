@@ -10,6 +10,11 @@ Read `DECISIONS.md` before changes. User instructions take precedence.
 - Run `npm test` after changes to rules, PDF or application logic. Medical implementation is not independent clinical validation.
 - Preserve the approved cream/terracotta design, sprout logo, compact steps, typography, rounded controls and keyboard focus. For UI changes check desktop and narrow/mobile states; do not hide overflow to conceal inaccessible content.
 
+## Android MVP
+
+- Исходники приложения и отдельного сервиса находятся в `mobile/`; перед изменениями прочитайте `mobile/AGENTS.md`. Сборка сайта не включает мобильные исходники.
+- Для мобильного MVP явно разрешены локальное хранение и облачное распознавание выбранных документов. Запреты ниже на хранение/передачу ответов относятся к анкете сайта. Реальные документы и секреты в Git запрещены для обоих компонентов.
+
 ## Medical content and privacy
 
 - Read `RULES.md` before clinical changes. Record exact source/version, applicability, exclusions, missing data and rationale; add meaningful boundary tests.

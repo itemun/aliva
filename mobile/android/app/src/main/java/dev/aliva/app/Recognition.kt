@@ -59,16 +59,24 @@ class Recognition(private val c:Context){
             .connectTimeout(15,TimeUnit.SECONDS).writeTimeout(40,TimeUnit.SECONDS)
             .readTimeout(95,TimeUnit.SECONDS).callTimeout(110,TimeUnit.SECONDS).build()
         val call=client.newCall(request)
-        val hook=currentCoroutineContext()[Job]?.invokeOnCompletion{if(it is CancellationException)call.cancel()}
-        try{call.execute().use{response->
-            check(response.isSuccessful){when(response.code){401->"Проверьте код доступа к распознаванию";429->"Сервис занят. Попробуйте позже";else->"Распознавание недоступно. Оригинал сохранён; можно повторить."}}
-            val result=response.body?.string() ?: error("Пустой ответ сервера")
+        val result=suspendCancellableCoroutine<String>{continuation->
+            continuation.invokeOnCancellation{call.cancel()}
+            call.enqueue(object:Callback{
+                override fun onFailure(call:Call,e:java.io.IOException){if(continuation.isActive)continuation.resumeWith(Result.failure(e))}
+                override fun onResponse(call:Call,response:Response){
+                    val value=runCatching{response.use{
+                        check(it.isSuccessful){when(it.code){401->"Проверьте код доступа к распознаванию";429->"Сервис занят. Попробуйте позже";else->"Распознавание недоступно. Оригинал сохранён; можно повторить."}}
+                        it.body?.string() ?: error("Пустой ответ сервера")
+                    }}
+                    if(continuation.isActive)continuation.resumeWith(value)
+                }
+            })
+        }
             check(result.length<=250000){"Ответ слишком большой"}
             val extraction=json.decodeFromString<Extraction>(result)
             check(extraction.pages.size==images.size && extraction.pages.map{it.page}.sorted()==(1..images.size).toList()){"Сервер не вернул все страницы. Оригиналы сохранены, повторите распознавание."}
             val mapped=(extraction.pages.map{it.copy(page=positions[it.page-1])}+failed).sortedBy{it.page}
             extraction.copy(pages=mapped,text=mapped.joinToString("\n\n"){"Страница ${it.page}\n${it.text}"},tasks=extraction.tasks.map{t->t.copy(sourcePage=t.sourcePage?.let{positions.getOrNull(it-1)})})
-        }}finally{hook?.dispose()}
     }
 }
 

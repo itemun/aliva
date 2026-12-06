@@ -20,7 +20,7 @@ import java.util.UUID
 @Serializable data class PageText(val page:Int,val text:String,val status:String="ok")
 @Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
 @Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
-@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0)
+@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null)
 @Serializable data class Task(val id:String=UUID.randomUUID().toString(),val title:String,val person:String="Я",val due:Long?=null,val remind:Boolean=false,val done:Boolean=false,val documentId:String?=null,val evidence:String="",val notifiedAt:Long?=null,val dateOnly:Boolean=false,val suggestionId:String?=null)
 @Serializable data class ExamGroup(val id:String=UUID.randomUUID().toString(),val name:String,val person:String="Я",val date:String="")
 @Serializable data class Library(val documents:List<Document> = emptyList(),val tasks:List<Task> = emptyList(),val groups:List<ExamGroup> = emptyList())
@@ -42,11 +42,15 @@ class Store(val context:Context) {
     } }
     suspend fun change(block:(Library)->Library)=withContext(Dispatchers.IO) { lock.withLock {
         check(ready.value){"Библиотека ещё не открыта"}
-        val next=block(state.value)
+        val changed=block(state.value)
+        val next=changed.copy(documents=changed.documents.map{d->
+            if(d.resultForTaskId!=null && changed.tasks.none{it.id==d.resultForTaskId && it.person==d.person && it.documentId!=d.id})d.copy(resultForTaskId=null)else d
+        }).cleanGroups()
         val stream=file.startWrite()
         try { stream.write(json.encodeToString(next).toByteArray()); file.finishWrite(stream); state.value=next }
         catch(e:Exception){file.failWrite(stream);throw e}
     } }
+    suspend fun <T> snapshot(block:(Library)->T):T=withContext(Dispatchers.IO){lock.withLock{check(ready.value);block(state.value)}}
     fun original(d:Document)=File(context.filesDir,"documents/${d.filename}")
     suspend fun import(uri:Uri,person:String):Document=withContext(Dispatchers.IO) {
         val resolver=context.contentResolver
@@ -91,22 +95,23 @@ class Store(val context:Context) {
         }
         Reminders.schedule(context,saved);return saved
     }
-    suspend fun deleteTask(task:Task){change{it.copy(tasks=it.tasks.filterNot{t->t.id==task.id})};Reminders.cancel(context,task.id)}
+    suspend fun deleteTask(task:Task){change{it.copy(tasks=it.tasks.filterNot{t->t.id==task.id},documents=it.documents.map{d->if(d.resultForTaskId==task.id)d.copy(resultForTaskId=null)else d})};Reminders.cancel(context,task.id)}
     suspend fun deleteDocument(d:Document){
         val current=state.value.documents.firstOrNull{it.id==d.id} ?: return
         val files=(current.pages.map{it.filename}+current.filename).filter{it.isNotBlank()}.distinct()
         change{it.copy(documents=it.documents.filterNot{x->x.id==d.id},tasks=it.tasks.map{t->if(t.documentId==d.id)t.copy(documentId=null,evidence="",suggestionId=null) else t}).cleanGroups()}
         withContext(Dispatchers.IO){files.forEach{deleteUnused(it)}}
     }
-    suspend fun saveExtraction(id:String,e:Extraction,expectedRevision:Int?=null){change{library->library.copy(documents=library.documents.map{d->
+    suspend fun saveExtraction(id:String,e:Extraction,expectedRevision:Int?=null,jobId:String?=null){change{library->library.copy(documents=library.documents.map{d->
         if(d.id!=id)d else {
+            check(jobId==null || d.ocrJobId==jobId){"Запрос больше не актуален"}
             check(expectedRevision==null || d.revision==expectedRevision){"Страницы изменились. Запустите распознавание ещё раз."}
             val tasks=e.tasks.map{n->
                 val candidates=d.extraction?.tasks.orEmpty().filter{it.evidence.trim()==n.evidence.trim()}
                 val old=candidates.firstOrNull{it.title==n.title} ?: candidates.singleOrNull()
                 if(old!=null)n.copy(identity=old.key())else n
             }
-            d.copy(extraction=e.copy(tasks=tasks),reviewed=false,recognizedRevision=d.revision)
+            d.copy(extraction=e.copy(tasks=tasks),metadataConfirmed=d.metadataConfirmed || d.reviewed,reviewed=false,recognizedRevision=d.revision,ocrState="",ocrJobId=null,ocrError="")
         }
     })}}
     private fun deleteUnused(filename:String){
@@ -169,10 +174,11 @@ class Store(val context:Context) {
             revised(d,list.filterNot{it.id==pageId})
         }})};removed?.let{deleteUnused(it)}
     }
+    suspend fun updateDraftMetadata(id:String,person:String,name:String){require(person.isNotBlank());change{library->library.copy(documents=library.documents.map{if(it.id==id && it.draft)it.copy(name=name.trim().ifBlank{"Новое исследование"},person=person.trim())else it})}}
     suspend fun finishDraft(id:String,person:String,name:String?=null){require(person.isNotBlank());change{library->
         library.copy(documents=library.documents.map{d->if(d.id!=id)d else{
             require(d.pages.isNotEmpty() || d.filename.isNotBlank()){"Сначала добавьте страницу"}
-            d.copy(draft=false,person=person.trim(),name=name?.trim()?.ifBlank{d.name} ?: d.name,groupId=if(d.person==person.trim())d.groupId else null)
+            d.copy(metadataConfirmed=d.metadataConfirmed || (name?.trim()?.isNotBlank()==true && name.trim()!="Новое исследование"),draft=false,person=person.trim(),resultForTaskId=if(d.person==person.trim())d.resultForTaskId else null,name=name?.trim()?.ifBlank{d.name} ?: d.name,groupId=if(d.person==person.trim())d.groupId else null)
         }},tasks=library.tasks.map{if(it.documentId==id)it.copy(person=person.trim())else it})
     }}
 
@@ -185,11 +191,23 @@ class Store(val context:Context) {
                 val duplicate=accepted.any{it.documentId==id && (n.suggestionId!=null && it.suggestionId==n.suggestionId || it.evidence==n.evidence && it.title==n.title)}
                 if(!duplicate){accepted+=n.copy(documentId=id,person=person);count++}
             }
-            library.copy(documents=library.documents.map{d->if(d.id==id)d.copy(name=title,date=date,person=person,category=category,reviewed=true,groupId=if(old.person==person)d.groupId else null)else d},tasks=accepted).cleanGroups()
+            library.copy(documents=library.documents.map{d->if(d.id==id)d.copy(name=title,date=date,person=person,category=category,reviewed=true,metadataConfirmed=true,resultForTaskId=if(old.person==person)old.resultForTaskId else null,groupId=if(old.person==person)d.groupId else null)else d},tasks=accepted).cleanGroups()
         }
         state.value.tasks.filter{it.documentId==id}.forEach{Reminders.schedule(context,it)}
         return count
     }
+    suspend fun linkResult(documentId:String,taskId:String?,complete:Boolean){
+        change{library->
+            val doc=library.documents.first{it.id==documentId}
+            if(taskId!=null)require(library.tasks.any{it.id==taskId && it.person==doc.person && it.documentId!=documentId}){"Выберите задачу этого человека"}
+            library.copy(documents=library.documents.map{if(it.id==documentId)it.copy(resultForTaskId=taskId)else it},tasks=library.tasks.map{if(it.id==taskId && complete)it.copy(done=true)else it})
+        }
+        state.value.tasks.firstOrNull{it.id==taskId}?.let{Reminders.schedule(context,it)}
+    }
+    suspend fun setOcrState(id:String,jobId:String,state:String,message:String=""){
+        change{library->library.copy(documents=library.documents.map{if(it.id==id && it.ocrJobId==jobId)it.copy(ocrState=state,ocrError=message)else it})}
+    }
+    suspend fun beginOcr(id:String,jobId:String){change{library->library.copy(documents=library.documents.map{if(it.id==id)it.copy(ocrState="queued",ocrJobId=jobId,ocrError="")else it})}}
     suspend fun saveGroup(id:String?,name:String,person:String,date:String,documentIds:Set<String>){
         require(name.isNotBlank() && documentIds.isNotEmpty()){"Укажите название и выберите документы"}
         require(validDate(date)){"Проверьте дату обследования"}
@@ -210,6 +228,6 @@ class Store(val context:Context) {
 class AlivaApplication:Application(){
     val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     val store by lazy{Store(this)}
-    override fun onCreate(){super.onCreate();Reminders.channel(this);scope.launch{store.load();if(store.ready.value)store.state.value.tasks.forEach{Reminders.schedule(this@AlivaApplication,it)}}}
+    override fun onCreate(){super.onCreate();Reminders.channel(this);scope.launch{store.load();if(store.ready.value)store.state.value.tasks.forEach{Reminders.schedule(this@AlivaApplication,it)};RecognitionWork.recover(this@AlivaApplication)}}
 }
 fun Context.app()=applicationContext as AlivaApplication

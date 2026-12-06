@@ -11,8 +11,8 @@ android {
         applicationId = "dev.aliva.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.1.4"
+        versionCode = 6
+        versionName = "0.1.5"
         testInstrumentationRunner = "dev.aliva.app.MvpInstrumentation"
     }
     buildFeatures { compose = true; buildConfig = true }
@@ -35,5 +35,6 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
+    implementation(libs.androidx.work.runtime.ktx)
     testImplementation("junit:junit:4.13.2")
 }

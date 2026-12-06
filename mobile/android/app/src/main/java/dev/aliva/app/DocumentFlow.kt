@@ -100,29 +100,47 @@ import java.time.*
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable fun DocumentGroupDialog(d:Document,library:Library,onDismiss:()->Unit,onSave:(String?,String,String,Set<String>)->Unit,onRemove:()->Unit){
     var selectedGroup by remember{mutableStateOf(d.groupId)}
-    val groups=library.groups.filter{it.person==d.person}
-    val initial=groups.firstOrNull{it.id==selectedGroup}
-    var name by remember{mutableStateOf(initial?.name ?: "Обследование")}
-    var date by remember{mutableStateOf(initial?.date ?: d.displayDate())}
-    var choose by remember{mutableStateOf(false)}
-    val selected=remember{mutableStateMapOf<String,Boolean>().apply{library.documents.filter{it.id==d.id || d.groupId!=null && it.groupId==d.groupId}.forEach{put(it.id,true)}}}
-    AlertDialog(onDismissRequest=onDismiss,title={Text("Документы обследования",style=MaterialTheme.typography.titleLarge)},text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
-        OutlinedButton({choose=!choose},Modifier.fillMaxWidth()){Text(groups.firstOrNull{it.id==selectedGroup}?.name ?: "Новое обследование");Icon(Icons.Outlined.ExpandMore,null)}
-        if(choose){
-            TextButton({selectedGroup=null;name="Обследование";date=d.displayDate();selected.clear();selected[d.id]=true;choose=false}){Text("+ Новое обследование")}
-            groups.forEach{g->TextButton({selectedGroup=g.id;name=g.name;date=g.date;selected.clear();library.documents.filter{it.id==d.id || it.groupId==g.id}.forEach{selected[it.id]=true};choose=false}){Text(g.name)}}
-        }
-        Field(name,"Название обследования"){name=it}
-        DateControl(date,"Дата обследования"){date=it}
-        Caption("Это группа отдельных документов: например, заключение и анализы. Для листов одного документа используйте «Изменить страницы».")
-        library.documents.filter{!it.draft && it.person==d.person && (it.id==d.id || it.groupId==null || it.groupId==selectedGroup)}.forEach{doc->
-            Row(Modifier.fillMaxWidth().clickable(enabled=doc.id!=d.id){selected[doc.id]=selected[doc.id]!=true},verticalAlignment=Alignment.CenterVertically){
-                Checkbox(selected[doc.id]==true,{selected[doc.id]=it},enabled=doc.id!=d.id)
-                Column(Modifier.weight(1f)){Text(doc.displayName(),style=MaterialTheme.typography.bodyMedium);Caption(doc.dateLabel())}
+    val groups=library.groups.filter{it.person==d.person};val initial=groups.firstOrNull{it.id==d.groupId}
+    var name by remember{mutableStateOf(initial?.name ?: "Обследование")};var date by remember{mutableStateOf(initial?.date ?: d.displayDate())}
+    var choose by remember{mutableStateOf(false)};var search by remember{mutableStateOf("")};var all by remember{mutableStateOf(false)};var discard by remember{mutableStateOf(false)}
+    val initialIds=library.documents.filter{it.id==d.id || d.groupId!=null && it.groupId==d.groupId}.map{it.id}.toSet()
+    val selected=remember{mutableStateMapOf<String,Boolean>().apply{initialIds.forEach{put(it,true)}}}
+    val dirty=selectedGroup!=d.groupId || name!=(initial?.name ?: "Обследование") || date!=(initial?.date ?: d.displayDate()) || selected.filterValues{it}.keys!=initialIds
+    val dismiss={if(dirty)discard=true else onDismiss()};val dirtyNow by rememberUpdatedState(dirty)
+    ModalBottomSheet(onDismissRequest=dismiss,containerColor=Paper,sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true,confirmValueChange={if(it==SheetValue.Hidden && dirtyNow){discard=true;false}else true})){
+        Column(Modifier.fillMaxWidth().fillMaxHeight(.95f).imePadding().padding(horizontal=24.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+            Text("Документы обследования",style=MaterialTheme.typography.headlineSmall)
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)){
+                item{Box{
+                    OutlinedButton({choose=true},Modifier.fillMaxWidth()){Text(groups.firstOrNull{it.id==selectedGroup}?.name ?: "Новое обследование");Icon(Icons.Outlined.ExpandMore,null)}
+                    DropdownMenu(choose,{choose=false},modifier=Modifier.heightIn(max=300.dp)){
+                        DropdownMenuItem(text={Text("+ Новое обследование")},onClick={selectedGroup=null;name="Обследование";date=d.displayDate();selected.clear();selected[d.id]=true;choose=false})
+                        groups.forEach{g->DropdownMenuItem(text={Text(g.name)},onClick={selectedGroup=g.id;name=g.name;date=g.date;selected.clear();library.documents.filter{it.id==d.id || it.groupId==g.id}.forEach{selected[it.id]=true};choose=false})}
+                    }
+                }}
+                item{Field(name,"Название обследования"){name=it}}
+                item{DateControl(date,"Дата обследования"){date=it}}
+                item{Caption("Группа самостоятельных документов одного человека. Для страниц одного документа используйте «Изменить страницы».")}
+                item{Field(search,"Найти документ"){search=it}}
+                item{Caption("Выбрано: ${selected.count{it.value}}")}
+                val available=library.documents.filter{!it.draft && it.person==d.person && (it.id==d.id || it.groupId==null || it.groupId==selectedGroup) && (it.displayName()+" "+it.displayDate()).contains(search,true)}.sortedWith(compareByDescending<Document>{selected[it.id]==true}.thenByDescending{it.displayDate()})
+                val visible=if(all || search.isNotBlank())available else available.take(maxOf(5,available.count{selected[it.id]==true}))
+                items(visible.size,key={visible[it].id}){index->val doc=visible[index]
+                    Row(Modifier.fillMaxWidth().clickable(enabled=doc.id!=d.id){selected[doc.id]=selected[doc.id]!=true}.padding(vertical=4.dp),verticalAlignment=Alignment.CenterVertically){
+                        Checkbox(selected[doc.id]==true,{selected[doc.id]=it},enabled=doc.id!=d.id)
+                        Column(Modifier.weight(1f)){Text(doc.displayName(),style=MaterialTheme.typography.bodyMedium);Caption(doc.dateLabel())}
+                    }
+                }
+                if(visible.size<available.size)item{TextButton({all=true}){Text("Показать все (${available.size})")}}
+                if(available.isEmpty())item{Caption("По запросу ничего не найдено")}
+                if(d.groupId!=null)item{TextButton(onRemove){Text("Убрать этот документ из обследования")}}
             }
+            Primary("Сохранить обследование",name.isNotBlank() && validDate(date)){onSave(selectedGroup,name,date,selected.filterValues{it}.keys)}
+            TextButton(dismiss,Modifier.fillMaxWidth()){Text("Отмена")}
         }
-        if(d.groupId!=null)TextButton(onRemove){Text("Убрать этот документ из обследования")}
-    }},confirmButton={TextButton({onSave(selectedGroup,name,date,selected.filterValues{it}.keys)},enabled=name.isNotBlank() && validDate(date)){Text("Сохранить")}},dismissButton={TextButton(onDismiss){Text("Отмена")}})
+    }
+    if(discard)AlertDialog(onDismissRequest={discard=false},title={Text("Не сохранять изменения обследования?")},confirmButton={TextButton(onDismiss){Text("Не сохранять")}},dismissButton={TextButton({discard=false}){Text("Продолжить")}})
 }

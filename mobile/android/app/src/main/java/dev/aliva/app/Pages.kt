@@ -47,7 +47,14 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
     var person by rememberSaveable(d.id){mutableStateOf(d.person)}
     var name by rememberSaveable(d.id){mutableStateOf(d.name)}
     var remove by remember{mutableStateOf<String?>(null)}
-    BackLink(onBack)
+    val scope=rememberCoroutineScope();var savingDraft by remember{mutableStateOf(false)};var failure by remember{mutableStateOf<String?>(null)}
+    fun proceed(action:()->Unit){if(!savingDraft)scope.launch{
+        savingDraft=true
+        try{if(d.draft)c.app().store.updateDraftMetadata(d.id,person,name);action()}catch(e:Exception){failure=e.message ?: "Не удалось сохранить черновик"}finally{savingDraft=false}
+    }}
+    BackHandler{proceed(onBack)}
+    BackLink{proceed(onBack)}
+    failure?.let{Text(it,color=MaterialTheme.colorScheme.error)}
     Heading(if(d.draft)"Страницы документа" else "Изменить страницы","${pages.size} из 10 · страницы сохраняются на телефоне")
     if(d.draft){Field(name,"Название документа"){name=it};PersonControl(person,people){person=it}}else Caption("Документ: ${d.displayName()} · ${d.person}")
     if(pages.isEmpty())Caption("Сфотографируйте первую страницу или выберите фото и PDF.")
@@ -57,23 +64,23 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
             Column(Modifier.weight(1f)){
                 Text("Страница ${i+1}",style=MaterialTheme.typography.titleMedium)
                 TextButton({onOpen(i)}){Text("Посмотреть")}
-                TextButton({onPhoto(p.id)},enabled=!busy){Text("Переснять")}
+                TextButton({proceed{onPhoto(p.id)}},enabled=!busy && !savingDraft){Text("Переснять")}
             }
         }
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
-            IconButton({onMove(p.id,-1)},enabled=!busy && i>0){Icon(Icons.Outlined.ArrowUpward,"Страницу ${i+1} выше")}
-            IconButton({onMove(p.id,1)},enabled=!busy && i<pages.lastIndex){Icon(Icons.Outlined.ArrowDownward,"Страницу ${i+1} ниже")}
-            TextButton({remove=p.id},enabled=!busy && (d.draft || pages.size>1)){Text("Удалить страницу")}
+            IconButton({onMove(p.id,-1)},enabled=!busy && !savingDraft && i>0){Icon(Icons.Outlined.ArrowUpward,"Страницу ${i+1} выше")}
+            IconButton({onMove(p.id,1)},enabled=!busy && !savingDraft && i<pages.lastIndex){Icon(Icons.Outlined.ArrowDownward,"Страницу ${i+1} ниже")}
+            TextButton({remove=p.id},enabled=!busy && !savingDraft && (d.draft || pages.size>1)){Text("Удалить страницу")}
         }
     }}
     if(pages.size<10){
-        OutlinedButton({onPhoto(null)},Modifier.fillMaxWidth(),enabled=!busy){Icon(Icons.Outlined.PhotoCamera,null);Spacer(Modifier.width(8.dp));Text("Добавить фото")}
-        OutlinedButton(onFiles,Modifier.fillMaxWidth(),enabled=!busy){Text("Добавить из файлов")}
+        OutlinedButton({proceed{onPhoto(null)}},Modifier.fillMaxWidth(),enabled=!busy && !savingDraft){Icon(Icons.Outlined.PhotoCamera,null);Spacer(Modifier.width(8.dp));Text("Добавить фото")}
+        OutlinedButton({proceed(onFiles)},Modifier.fillMaxWidth(),enabled=!busy && !savingDraft){Text("Добавить из файлов")}
     }
     if(d.stale())Caption("Страницы изменились. Обновите распознавание; созданные задачи сохранятся.")
-    Primary(if(d.extraction==null)"Сохранить и распознать" else "Обновить распознавание",!busy && pages.isNotEmpty()){onSave(person,name,true)}
-    OutlinedButton({onSave(person,name,false)},Modifier.fillMaxWidth(),enabled=!busy && pages.isNotEmpty()){Text(if(d.draft)"Только сохранить" else "Готово")}
-    if(d.draft){Caption("Можно выйти и продолжить позже — черновик уже сохранён.");TextButton(onDelete,enabled=!busy){Text("Удалить черновик")}}
+    Primary(if(d.extraction==null)"Сохранить и распознать" else "Обновить распознавание",!busy && !savingDraft && pages.isNotEmpty()){onSave(person,name,true)}
+    OutlinedButton({onSave(person,name,false)},Modifier.fillMaxWidth(),enabled=!busy && !savingDraft && pages.isNotEmpty()){Text(if(d.draft)"Только сохранить" else "Готово")}
+    if(d.draft){Caption("Страницы сохраняются сразу. При выходе сохранятся также название и владелец.");TextButton(onDelete,enabled=!busy && !savingDraft){Text("Удалить черновик")}}
     remove?.let{id->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить страницу?")},text={Text("Остальные страницы и задачи сохранятся.")},confirmButton={TextButton({remove=null;onRemove(id)}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
 }
 

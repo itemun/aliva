@@ -87,6 +87,9 @@ class MvpInstrumentation:Instrumentation(){
             store.saveTask(alarm)
             withTimeout(18000){while(c.getSystemService(NotificationManager::class.java).activeNotifications.none{it.tag==alarm.id} || store.state.value.tasks.first{it.id==alarm.id}.notifiedAt==null)delay(250)}
             check(store.state.value.tasks.first{it.id==alarm.id}.notifiedAt!=null){"delivery must be persisted"}
+            Reminders.schedule(c,store.state.value.tasks.first{it.id==alarm.id});delay(200)
+            check(c.getSystemService(NotificationManager::class.java).activeNotifications.any{it.tag==alarm.id}){"resuming app must preserve delivered notifications"}
+            check(reminderLabel(alarm,false,true).contains("запрещены"))
             store.saveTask(alarm.copy(done=true));withTimeout(5000){while(c.getSystemService(NotificationManager::class.java).activeNotifications.any{it.tag==alarm.id})delay(100)}
             store.deleteDocument(first);check(!store.original(first).exists());check(store.state.value.tasks.first{it.id==task.id}.documentId==null)
             store.deleteTask(task);store.deleteDocument(other);file.delete()
@@ -127,6 +130,60 @@ class MvpInstrumentation:Instrumentation(){
             check(store.state.value.taskForSuggestion(draft.id,updated)?.id==linked.id){"recognizing again must preserve task identity"}
             val partial=e.copy(pages=listOf(PageText(1,"One"),PageText(2,"[неразборчиво]","unreadable")))
             store.saveExtraction(draft.id,partial,doc().revision);check(doc().extraction!!.pages.any{it.status=="unreadable"})
+            // Confirmed metadata must survive a fresh extraction, including changed model proposals.
+            store.confirm(draft.id,"My own title","2025-01-03","Test","УЗИ",emptyList())
+            store.saveExtraction(draft.id,partial.copy(title="Model title",date="2026-12-01",category="Other"),doc().revision)
+            check(doc().displayName()=="My own title" && doc().displayDate()=="2025-01-03" && doc().category=="УЗИ" && doc().metadataConfirmed && !doc().reviewed)
+            store.beginOcr(draft.id,"new-job")
+            check(runCatching{store.saveExtraction(draft.id,e,doc().revision,"old-job")}.isFailure)
+            store.setOcrState(draft.id,"old-job","failed","stale error")
+            check(doc().ocrState=="queued")
+            store.setOcrState(draft.id,"new-job","failed","Synthetic interrupted job")
+            val resultDoc=store.createDraft();store.addPages(resultDoc.id,photoUri());store.finishDraft(resultDoc.id,"Test","Result")
+            val ownerTask=store.saveTask(Task(title="Owner change test",person="Test"))
+            store.linkResult(resultDoc.id,ownerTask.id,false)
+            store.saveTask(ownerTask.copy(person="Family Test"))
+            check(store.state.value.documents.first{it.id==resultDoc.id}.resultForTaskId==null){"changing task owner must detach another person's result"}
+            store.deleteTask(ownerTask)
+            store.linkResult(resultDoc.id,linked.id,true)
+            check(store.state.value.tasks.first{it.id==linked.id}.done)
+            store.saveGroup(null,"Backup group","Test","2025-01-03",setOf(draft.id,resultDoc.id))
+            val backupFile=File(c.cacheDir,"camera/test-backup.zip")
+            val backupUri=FileProvider.getUriForFile(c,"${c.packageName}.files",backupFile)
+            Backups.export(c,backupUri)
+            val prepared=Backups.prepare(c,backupUri)
+            val before=store.state.value
+            val savedPages=doc().pages.map{it.id to it.pdfIndex}
+            check(Backups.counts(before,prepared.library).documents==0)
+            val malicious=File(c.cacheDir,"camera/invalid-backup.zip")
+            java.util.zip.ZipOutputStream(malicious.outputStream()).use{z->z.putNextEntry(java.util.zip.ZipEntry("../library.json"));z.write("{}".toByteArray());z.closeEntry()}
+            check(runCatching{Backups.prepare(c,FileProvider.getUriForFile(c,"${c.packageName}.files",malicious))}.isFailure)
+            val broken=File(c.cacheDir,"camera/broken-backup.zip")
+            java.util.zip.ZipInputStream(backupFile.inputStream()).use{input->java.util.zip.ZipOutputStream(broken.outputStream()).use{out->while(true){val entry=input.nextEntry ?: break;out.putNextEntry(java.util.zip.ZipEntry(entry.name));if(entry.name=="library.json")out.write("{}".toByteArray())else input.copyTo(out);out.closeEntry()}}}
+            check(runCatching{Backups.prepare(c,FileProvider.getUriForFile(c,"${c.packageName}.files",broken))}.isFailure)
+            check(store.state.value==before){"invalid archives must leave the library intact"}
+            store.deleteDocument(doc());store.deleteDocument(resultDoc);store.deleteTask(linked)
+            val restored=Backups.restore(c,prepared)
+            check(restored.documents==2 && restored.tasks==1 && restored.groups==1)
+            check(doc().pages.map{it.id to it.pdfIndex}==savedPages && doc().pages.all{File(c.filesDir,"documents/${it.filename}").exists()})
+            check(store.state.value.documents.first{it.id==resultDoc.id}.resultForTaskId==linked.id)
+            check(store.state.value.tasks.first{it.id==linked.id}.done)
+            store.confirm(draft.id,"Newer title","2025-01-03","Test","УЗИ",emptyList())
+            val again=Backups.restore(c,prepared)
+            check(again.documents==0 && again.tasks==0 && doc().name=="Newer title"){"restore must be additive and idempotent"}
+            prepared.close();backupFile.delete();broken.delete();malicious.delete()
+            store.deleteDocument(store.state.value.documents.first{it.id==resultDoc.id})
+            // The durable worker writes a recoverable error without a paid request.
+            val rc=Recognition(c);val previousAddress=rc.url;val previousCode=rc.token
+            try{
+                rc.configure("https://127.0.0.1:1","synthetic-test")
+                RecognitionWork.enqueue(c,doc())
+                withTimeout(25000){while(doc().ocrBusy())delay(100)}
+                check(doc().ocrState=="failed" && doc().ocrError.isNotBlank())
+                val freshWorkerState=Store(c);freshWorkerState.load();check(freshWorkerState.state.value.documents.first{it.id==draft.id}.ocrState=="failed")
+                store.beginOcr(draft.id,java.util.UUID.randomUUID().toString());RecognitionWork.recover(c)
+                check(doc().ocrState=="failed"){"orphaned queue state must recover"}
+            }finally{RecognitionWork.cancel(c,doc());rc.configure(previousAddress,previousCode)}
             val files=doc().pages.map{File(c.filesDir,"documents/${it.filename}")}
             store.deleteDocument(doc());check(files.none{it.exists()});check(store.state.value.tasks.first{it.id==linked.id}.documentId==null);store.deleteTask(linked)
             val empty=store.createDraft();check(runCatching{store.finishDraft(empty.id,"Test")}.isFailure);store.deleteDocument(empty)
@@ -135,7 +192,7 @@ class MvpInstrumentation:Instrumentation(){
             if(!account.exists)account.create("test-user","test-password-123")
             check(account.verify("test-user","test-password-123"));check(!account.verify("test-user","wrong-password"))
             check(!validDate("2026-02-30"));check(validDate("2026-12-04"));check(isoMillis("not a date")==null)
-            result.putString("stream","PASS: multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
+            result.putString("stream","PASS: backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
     private suspend fun liveCheck(){
@@ -163,7 +220,11 @@ class MvpInstrumentation:Instrumentation(){
             }
             store.finishDraft(draft.id,"Cloud Test")
             val imported=store.state.value.documents.first{it.id==draft.id}
-            val extraction=recognition.recognize(imported)
+            RecognitionWork.enqueue(c,imported)
+            withTimeout(130000){while(store.state.value.documents.first{it.id==imported.id}.ocrBusy())delay(250)}
+            val completed=store.state.value.documents.first{it.id==imported.id}
+            check(completed.ocrState.isEmpty())
+            val extraction=completed.extraction ?: error("Worker did not save extraction")
             check(extraction.date=="2026-12-04" && (extraction.text.contains("5.2") || extraction.text.contains("5,2")))
             check(extraction.pages.size==2 && extraction.pages.all{it.status=="ok"})
             check(extraction.tasks.any{it.date=="2026-12-18" && it.sourcePage==2})
@@ -171,6 +232,6 @@ class MvpInstrumentation:Instrumentation(){
             val reopened=Store(c);reopened.load()
             check(reopened.state.value.documents.first{it.id==imported.id}.extraction!!.pages.size==2)
             check(reopened.state.value.tasks.none{it.documentId==imported.id})
-        }finally{doc?.let{store.deleteDocument(it)};file.delete();recognition.configure(previousUrl,previousToken)}
+        }finally{doc?.let{RecognitionWork.cancel(c,it);store.deleteDocument(it)};file.delete();recognition.configure(previousUrl,previousToken)}
     }
 }

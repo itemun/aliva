@@ -233,10 +233,13 @@ class MainActivity:ComponentActivity(){
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable fun ColumnScope.DocumentsScreen(documents:List<Document>,groups:List<ExamGroup> = emptyList(),recognizingId:String?=null,onAdd:()->Unit,onOpen:(Document)->Unit){
-    Text("Документы",style=MaterialTheme.typography.headlineMedium)
-    Primary("Добавить документ",onClick=onAdd)
     var search by rememberSaveable{mutableStateOf("")};var filter by rememberSaveable{mutableStateOf("Все")}
-    OutlinedTextField(search,{search=it},placeholder={Text("Найти документ")},leadingIcon={Icon(Icons.Outlined.Search,null)},singleLine=true,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(28.dp))
+    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp),verticalAlignment=Alignment.CenterVertically){
+        OutlinedTextField(search,{search=it},placeholder={Text("Найти документ",maxLines=1,overflow=TextOverflow.Ellipsis)},leadingIcon={Icon(Icons.Outlined.Search,null)},singleLine=true,modifier=Modifier.weight(1f),shape=RoundedCornerShape(28.dp))
+        FilledIconButton(onAdd,modifier=Modifier.size(56.dp),shape=CircleShape,colors=IconButtonDefaults.filledIconButtonColors(containerColor=Terra,contentColor=Paper)){
+            Icon(Icons.Outlined.Add,"Добавить документ",Modifier.size(28.dp))
+        }
+    }
     val people=documents.map{it.person}.distinct()
     if(people.size>1)Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(8.dp)){(listOf("Все")+people).forEach{p->FilterChip(filter==p,{filter=p},label={Text(p)})}}
     var groupFilter by remember{mutableStateOf<String?>(null)}
@@ -449,14 +452,19 @@ class MainActivity:ComponentActivity(){
 @Composable fun CalendarScreen(tasks:List<Task>,onAdd:(LocalDate?)->Unit,onEdit:(Task)->Unit,onToggle:(Task)->Unit){
     var month by remember{mutableStateOf(YearMonth.now())};var selected by remember{mutableStateOf<LocalDate?>(null)}
     val permissions=reminderPermissions()
-    Heading("Ваш план","Небольшие шаги, которые не потеряются")
-    TextButton({month=YearMonth.now();selected=LocalDate.now()}){Text("Сегодня")}
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text(month.format(DateTimeFormatter.ofPattern("LLLL yyyy",Ru)).replaceFirstChar{it.uppercase()},style=MaterialTheme.typography.titleMedium);Row{IconButton({month=month.minusMonths(1);selected=null}){Icon(Icons.Outlined.ChevronLeft,"Предыдущий месяц")};IconButton({month=month.plusMonths(1);selected=null}){Icon(Icons.Outlined.ChevronRight,"Следующий месяц")}}}
     Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
         Row{listOf("Пн","Вт","Ср","Чт","Пт","Сб","Вс").forEach{Text(it,Modifier.weight(1f),textAlign=TextAlign.Center,style=MaterialTheme.typography.bodySmall,color=Muted)}}
         val offset=month.atDay(1).dayOfWeek.value-1;val count=((offset+month.lengthOfMonth()+6)/7)*7
         (0 until count step 7).forEach{start->Row{(start until start+7).forEach{cell->val n=cell-offset+1;val day=if(n in 1..month.lengthOfMonth())month.atDay(n)else null
-            Column(Modifier.weight(1f).height(48.dp).clip(CircleShape).background(if(day!=null && (selected==day || selected==null && day==LocalDate.now()))Terra else Cream).clickable(enabled=day!=null){selected=if(selected==day)null else day},horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){if(day!=null){val active=selected==day || selected==null && day==LocalDate.now();Text(n.toString(),color=if(active)Paper else Ink);val has=tasks.any{!it.done && it.due!=null && Instant.ofEpochMilli(it.due).atZone(ZoneId.systemDefault()).toLocalDate()==day};if(has)Box(Modifier.size(4.dp).background(if(active)Paper else Terra,CircleShape))}}
+            Box(Modifier.weight(1f).height(48.dp).clip(CircleShape).clickable(enabled=day!=null){selected=if(selected==day)null else day},contentAlignment=Alignment.Center){if(day!=null){
+                val active=selected==day;val today=day==LocalDate.now()
+                Column(Modifier.size(44.dp).then(if(today)Modifier.border(1.5.dp,Terra,CircleShape)else Modifier).padding(3.dp).clip(CircleShape).background(if(active)Terra else Cream),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
+                    Text(n.toString(),color=if(active)Paper else Ink)
+                    val has=tasks.any{!it.done && it.due!=null && Instant.ofEpochMilli(it.due).atZone(ZoneId.systemDefault()).toLocalDate()==day}
+                    if(has)Box(Modifier.size(4.dp).background(if(active)Paper else Terra,CircleShape))
+                }
+            }}
         }}}
     }
     HorizontalDivider(color=Line)

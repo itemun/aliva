@@ -30,6 +30,33 @@ class MvpInstrumentation:Instrumentation(){
             check(store.import(uri,"Test").id==first.id){"duplicate must not create another document"}
             check(first.pages.isEmpty() && store.pageCount(first)==1){"legacy photos must show one page without migration"}
             check(store.pageCount(Document(name="Empty draft",filename="",mime="image/jpeg",hash="",draft=true))==0)
+            val abandoned=store.createDraft()
+            check(!abandoned.hasDraftContent())
+            store.updateDraftMetadata(abandoned.id,"Я","   ")
+            check(store.discardEmptyDraft(abandoned.id))
+            check(store.discardEmptyDraft(abandoned.id)){"cancel must be idempotent"}
+            val afterCancel=Store(c);afterCancel.load()
+            check(afterCancel.state.value.documents.none{it.id==abandoned.id}){"empty draft must not return after reload"}
+            val namedDraft=store.createDraft()
+            store.updateDraftMetadata(namedDraft.id,"Я","Test draft title")
+            check(!store.discardEmptyDraft(namedDraft.id)){"typed metadata must survive cancellation of a file picker"}
+            val namedReload=Store(c);namedReload.load()
+            check(namedReload.state.value.documents.first{it.id==namedDraft.id}.name=="Test draft title")
+            store.deleteDocument(namedDraft)
+            val ownerDraft=store.createDraft()
+            store.updateDraftMetadata(ownerDraft.id,"Family Test",ownerDraft.name)
+            check(!store.discardEmptyDraft(ownerDraft.id)){"selected owner is user input"}
+            store.deleteDocument(ownerDraft)
+            val pageDraft=store.createDraft()
+            check(!pageDraft.hasDraftContent()) // Stale UI snapshot before the import completes.
+            store.addPages(pageDraft.id,uri)
+            check(!store.discardEmptyDraft(pageDraft.id)){"a newly imported page must not be discarded by stale UI"}
+            val draftFile=store.original(store.state.value.documents.first{it.id==pageDraft.id})
+            check(draftFile.exists())
+            store.deleteDocument(pageDraft)
+            check(!draftFile.exists()){"explicit discard must remove the draft's private files"}
+            check(!store.discardEmptyDraft(first.id)){"saved documents must not be removed"}
+            check(store.original(first).readBytes().contentEquals(original))
             check(listOf(1,2,5,11,21,22).map(::pageCountLabel)==listOf("1 страница","2 страницы","5 страниц","11 страниц","21 страница","22 страницы"))
             val timezone=java.time.ZoneId.of("Europe/Moscow")
             val selectedDay=java.time.LocalDate.of(2026,12,7)

@@ -109,8 +109,16 @@ class MainActivity:ComponentActivity(){
     var viewer by rememberSaveable{mutableStateOf<Int?>(null)}
     val notifications=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ }
     fun runAction(block:suspend ()->Unit){scope.launch{busy=true;try{block()}catch(e:CancellationException){throw e}catch(e:Exception){error=e.message ?: "Не удалось выполнить действие"}finally{busy=false}}}
+    fun closeIfEmptyDraft(id:String){
+        val d=store.state.value.documents.firstOrNull{it.id==id} ?: return
+        if(d.draft && !d.hasDraftContent())runAction{
+            if(store.discardEmptyDraft(id) && documentId==id){editingPages=false;documentId=null}
+        }
+    }
     val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()){uris->
         val target=pickerTarget
+        pickerTarget=null
+        if(target!=null && uris.isEmpty())closeIfEmptyDraft(target)
         if(target!=null && uris.isNotEmpty())runAction{
             var failures=0;var reason=""
             uris.forEach{uri->try{store.addPages(target,uri)}catch(e:Exception){failures++;reason=e.message.orEmpty()}}
@@ -125,8 +133,8 @@ class MainActivity:ComponentActivity(){
     }
     LaunchedEffect(requestedTask){if(requestedTask!=null)taskEditor=library.tasks.firstOrNull{it.id==requestedTask}}
     val current=library.documents.firstOrNull{it.id==documentId}
-    if(capturing && current!=null){CapturePages(current,replacement,onDone={capturing=false;replacement=null},onSaved={},onError={error=it;android.widget.Toast.makeText(c,it,android.widget.Toast.LENGTH_LONG).show()});return}
-    BackHandler(enabled=taskEditor==null && (settings || current!=null)){when{settings->settings=false;review->review=false;editingPages->{editingPages=false;documentId=null};else->documentId=null}}
+    if(capturing && current!=null){CapturePages(current,replacement,onDone={capturing=false;replacement=null;closeIfEmptyDraft(current.id)},onSaved={},onError={error=it;android.widget.Toast.makeText(c,it,android.widget.Toast.LENGTH_LONG).show()});return}
+    BackHandler(enabled=taskEditor==null && !editingPages && (settings || current!=null)){when{settings->settings=false;review->review=false;else->documentId=null}}
     val pageScroll=rememberScrollState()
     LaunchedEffect(tab,documentId,settings,review,editingPages){pageScroll.scrollTo(0)}
     Scaffold(containerColor=Cream,topBar={
@@ -175,7 +183,10 @@ class MainActivity:ComponentActivity(){
         Caption("Добавьте страницы одного документа. Самостоятельные заключения сохраняйте отдельно; затем их можно объединить в обследование.")
         OutlinedButton({beginDocument(false)},Modifier.fillMaxWidth()){Text("Выбрать страницы: фото или PDF")}
     }},confirmButton={TextButton({addMenu=false}){Text("Отмена")}})
-    filesHint?.let{id->AlertDialog(onDismissRequest={filesHint=null},title={Text("Страницы одного документа")},text={Text("Выберите фото или PDF одного заключения — они сохранятся одной карточкой. Для самостоятельных исследований создавайте отдельные документы.")},confirmButton={TextButton({filesHint=null;pickerTarget=id;picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}){Text("Выбрать страницы")}},dismissButton={TextButton({filesHint=null}){Text("Отмена")}})}
+    filesHint?.let{id->
+        val cancel={filesHint=null;closeIfEmptyDraft(id)}
+        AlertDialog(onDismissRequest=cancel,title={Text("Страницы одного документа")},text={Text("Выберите фото или PDF одного заключения — они сохранятся одной карточкой. Для самостоятельных исследований создавайте отдельные документы.")},confirmButton={TextButton({filesHint=null;pickerTarget=id;picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}){Text("Выбрать страницы")}},dismissButton={TextButton(cancel){Text("Отмена")}})
+    }
     if(viewer!=null && current!=null)PagesViewer(current,viewer!!){viewer=null}
     cloudConfirm?.let{doc->AlertDialog(onDismissRequest={cloudConfirm=null},title={Text("Распознать документ?")},text={Text("Страницы этого документа будут отправлены облачному сервису распознавания. Оригинал останется на телефоне. Проверьте результат перед сохранением задач.")},confirmButton={TextButton({cloudConfirm=null;runAction{RecognitionWork.enqueue(c,doc)}}){Text("Распознать")}},dismissButton={TextButton({cloudConfirm=null}){Text("Отмена")}})}
     remove?.let{doc->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить документ?")},text={Text("Оригинал и распознанные данные будут удалены с телефона. Связанные задачи останутся без вложения.")},confirmButton={TextButton({remove=null;if(demo)documentId=null else runAction{RecognitionWork.cancel(c,doc);store.deleteDocument(doc);documentId=null;editingPages=false}}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
@@ -513,10 +524,13 @@ class MainActivity:ComponentActivity(){
     val dirty=base!=task.documentId || evidence!=task.evidence || title!=task.title || person!=task.person || due!=task.due || remind!=task.remind || (due!=null && dateOnly!=task.dateOnly)
     val dismiss={if(dirty)discard=true else onDismiss()}
     val dirtyNow by rememberUpdatedState(dirty)
+    val scope=rememberCoroutineScope()
+    val sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true,confirmValueChange={if(it==SheetValue.Hidden && dirtyNow){discard=true;false}else true})
+    fun resumeEditing(){discard=false;pendingResult=null;scope.launch{sheetState.show()}}
     BackHandler{dismiss()}
     val permissions=reminderPermissions()
     val notificationPermission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ }
-    ModalBottomSheet(onDismissRequest=dismiss,containerColor=Paper,sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true,confirmValueChange={if(it==SheetValue.Hidden && dirtyNow){discard=true;false}else true})){
+    ModalBottomSheet(onDismissRequest=dismiss,containerColor=Paper,sheetState=sheetState){
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal=24.dp).padding(bottom=32.dp),verticalArrangement=Arrangement.spacedBy(16.dp)){
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){Text(if(!existing)"Новая задача" else "Следующий шаг",Modifier.weight(1f),style=MaterialTheme.typography.headlineMedium);IconButton(dismiss){Icon(Icons.Outlined.Close,"Закрыть")}}
             Field(title,"Что нужно сделать"){title=it}
@@ -549,7 +563,7 @@ class MainActivity:ComponentActivity(){
     if(timeDialog)TaskDateTimeDialog(due,dateOnly,requireTime=enableReminder,onDismiss={timeDialog=false},onSelect={value,onlyDate->
         due=value;dateOnly=onlyDate;if(value==null || onlyDate)remind=false else if(enableReminder)remind=true;timeDialog=false
     })
-    if(discard)AlertDialog(onDismissRequest={discard=false},title={Text("Не сохранять изменения?")},text={Text("Вы можете вернуться к редактированию задачи.")},confirmButton={TextButton({val target=pendingResult;if(target!=null)onResultOpen(target)else onDismiss()}){Text("Не сохранять")}},dismissButton={TextButton({discard=false;pendingResult=null}){Text("Продолжить")}})
+    if(discard)AlertDialog(onDismissRequest={resumeEditing()},title={Text("Не сохранять изменения?")},text={Text("Вы можете вернуться к редактированию задачи.")},confirmButton={TextButton({val target=pendingResult;if(target!=null)onResultOpen(target)else onDismiss()}){Text("Не сохранять")}},dismissButton={TextButton({resumeEditing()}){Text("Продолжить")}})
     if(deleting)AlertDialog(onDismissRequest={deleting=false},title={Text("Удалить задачу?")},confirmButton={TextButton({onDelete(task)}){Text("Удалить")}},dismissButton={TextButton({deleting=false}){Text("Отмена")}})
 }
 

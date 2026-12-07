@@ -16,6 +16,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -47,13 +48,20 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
     var person by rememberSaveable(d.id){mutableStateOf(d.person)}
     var name by rememberSaveable(d.id){mutableStateOf(d.name)}
     var remove by remember{mutableStateOf<String?>(null)}
+    var leaving by rememberSaveable(d.id){mutableStateOf(false)}
     val scope=rememberCoroutineScope();var savingDraft by remember{mutableStateOf(false)};var failure by remember{mutableStateOf<String?>(null)}
-    fun proceed(action:()->Unit){if(!savingDraft)scope.launch{
+    fun proceed(action:suspend ()->Unit){if(!savingDraft && !busy)scope.launch{
         savingDraft=true
         try{if(d.draft)c.app().store.updateDraftMetadata(d.id,person,name);action()}catch(e:Exception){failure=e.message ?: "Не удалось сохранить черновик"}finally{savingDraft=false}
     }}
-    BackHandler{proceed(onBack)}
-    BackLink{proceed(onBack)}
+    fun leave(){
+        if(busy || savingDraft)return
+        if(!d.draft)onBack()
+        else if(d.hasDraftContent(name,person))leaving=true
+        else proceed{if(c.app().store.discardEmptyDraft(d.id))onBack()else leaving=true}
+    }
+    BackHandler{leave()}
+    BackLink{leave()}
     failure?.let{Text(it,color=MaterialTheme.colorScheme.error)}
     Heading(if(d.draft)"Страницы документа" else "Изменить страницы","${pages.size} из 10 · страницы сохраняются на телефоне")
     if(d.draft){Field(name,"Название документа"){name=it};PersonControl(person,people){person=it}}else Caption("Документ: ${d.displayName()} · ${d.person}")
@@ -75,12 +83,26 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
     }}
     if(pages.size<10){
         OutlinedButton({proceed{onPhoto(null)}},Modifier.fillMaxWidth(),enabled=!busy && !savingDraft){Icon(Icons.Outlined.PhotoCamera,null);Spacer(Modifier.width(8.dp));Text("Добавить фото")}
-        OutlinedButton({proceed(onFiles)},Modifier.fillMaxWidth(),enabled=!busy && !savingDraft){Text("Добавить из файлов")}
+        OutlinedButton({proceed{onFiles()}},Modifier.fillMaxWidth(),enabled=!busy && !savingDraft){Text("Добавить из файлов")}
     }
     if(d.stale())Caption("Страницы изменились. Обновите распознавание; созданные задачи сохранятся.")
     Primary(if(d.extraction==null)"Сохранить и распознать" else "Обновить распознавание",!busy && !savingDraft && pages.isNotEmpty()){onSave(person,name,true)}
     OutlinedButton({onSave(person,name,false)},Modifier.fillMaxWidth(),enabled=!busy && !savingDraft && pages.isNotEmpty()){Text(if(d.draft)"Только сохранить" else "Готово")}
-    if(d.draft){Caption("Страницы сохраняются сразу. При выходе сохранятся также название и владелец.");TextButton(onDelete,enabled=!busy && !savingDraft){Text("Удалить черновик")}}
+    if(d.draft){Caption("Страницы сохраняются на телефоне во время работы. При выходе можно оставить черновик или удалить его.");TextButton(onDelete,enabled=!busy && !savingDraft){Text("Удалить черновик")}}
+    if(leaving)Dialog(onDismissRequest={if(!savingDraft)leaving=false}){
+        Surface(color=Paper,shape=RoundedCornerShape(24.dp)){
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                Text("Сохранить черновик?",style=MaterialTheme.typography.headlineSmall)
+                Caption("Можно вернуться к документу позже или удалить черновик вместе с добавленными страницами.")
+                Primary("Сохранить черновик",!savingDraft && !busy){proceed{onBack()}}
+                OutlinedButton({if(!savingDraft && !busy)scope.launch{
+                    savingDraft=true
+                    try{c.app().store.deleteDocument(d);onBack()}catch(e:Exception){failure=e.message ?: "Не удалось удалить черновик";leaving=false}finally{savingDraft=false}
+                }},Modifier.fillMaxWidth(),enabled=!savingDraft && !busy){Text("Удалить и выйти")}
+                TextButton({leaving=false},Modifier.fillMaxWidth(),enabled=!savingDraft){Text("Продолжить редактирование",textAlign=androidx.compose.ui.text.style.TextAlign.Center)}
+            }
+        }
+    }
     remove?.let{id->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить страницу?")},text={Text("Остальные страницы и задачи сохранятся.")},confirmButton={TextButton({remove=null;onRemove(id)}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
 }
 
@@ -91,7 +113,7 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
     var saving by remember{mutableStateOf(false)};var cameraReady by remember{mutableStateOf(false)};var failure by remember{mutableStateOf<String?>(null)}
     val capture=remember{ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()}
     val preview=remember{PreviewView(c).apply{implementationMode=PreviewView.ImplementationMode.COMPATIBLE;scaleType=PreviewView.ScaleType.FIT_CENTER}}
-    BackHandler(enabled=!saving){onDone()}
+    BackHandler{if(!saving)onDone()}
     LaunchedEffect(Unit){if(!permitted)permission.launch(Manifest.permission.CAMERA)}
     DisposableEffect(permitted){
         var provider:ProcessCameraProvider?=null;var disposed=false

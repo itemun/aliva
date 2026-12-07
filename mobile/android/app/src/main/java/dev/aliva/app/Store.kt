@@ -24,6 +24,9 @@ import java.util.UUID
 @Serializable data class Task(val id:String=UUID.randomUUID().toString(),val title:String,val person:String="Я",val due:Long?=null,val remind:Boolean=false,val done:Boolean=false,val documentId:String?=null,val evidence:String="",val notifiedAt:Long?=null,val dateOnly:Boolean=false,val suggestionId:String?=null)
 @Serializable data class ExamGroup(val id:String=UUID.randomUUID().toString(),val name:String,val person:String="Я",val date:String="")
 @Serializable data class Library(val documents:List<Document> = emptyList(),val tasks:List<Task> = emptyList(),val groups:List<ExamGroup> = emptyList())
+fun Document.hasDraftContent(name:String=this.name,person:String=this.person)=
+    pages.isNotEmpty() || filename.isNotBlank() || (name.isNotBlank() && name.trim()!="Новое исследование") ||
+        person.trim()!="Я" || date.isNotBlank() || extraction!=null || groupId!=null || resultForTaskId!=null || reviewed || metadataConfirmed
 fun SuggestedTask.key():String=identity ?: MessageDigest.getInstance("SHA-256").digest((title+"\u0000"+evidence+"\u0000"+date.orEmpty()).toByteArray()).joinToString(""){"%02x".format(it)}
 fun Library.taskForSuggestion(documentId:String,s:SuggestedTask):Task?=tasks.firstOrNull{it.documentId==documentId && (it.suggestionId==s.key() || it.suggestionId==null && it.title==s.title && it.evidence==s.evidence)}
 private fun Library.cleanGroups()=copy(groups=groups.filter{g->documents.any{it.groupId==g.id}})
@@ -130,6 +133,16 @@ class Store(val context:Context) {
     suspend fun createDraft():Document{
         val d=Document(name="Новое исследование",filename="",mime="image/jpeg",hash="",draft=true)
         change{it.copy(documents=it.documents+d)};return d
+    }
+    /** Re-check under the write lock: a page imported meanwhile must never be discarded. */
+    suspend fun discardEmptyDraft(id:String):Boolean{
+        var removed=false
+        change{library->
+            val d=library.documents.firstOrNull{it.id==id}
+            removed=d==null || (d.draft && !d.hasDraftContent() && library.tasks.none{it.documentId==id})
+            if(removed)library.copy(documents=library.documents.filterNot{it.id==id})else library
+        }
+        return removed
     }
     private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1)
     suspend fun addPages(id:String,uri:Uri,replaceId:String?=null)=withContext(Dispatchers.IO){

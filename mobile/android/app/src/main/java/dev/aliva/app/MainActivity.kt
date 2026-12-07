@@ -261,7 +261,7 @@ class MainActivity:ComponentActivity(){
         }
         FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
             groups.firstOrNull{it.id==d.groupId}?.let{Tag(it.name)}
-            if(d.pages.isNotEmpty())Tag("Страниц: ${d.pages.size}")
+            Tag(documentPageCount(d)?.let{pageCountLabel(it)} ?: "Страниц: —")
             if(d.reviewed && d.category!="Другое")Tag(d.category)
             Tag(if(d.draft)"Черновик" else if(d.stale())"Страницы изменились" else if(d.ocrBusy())(if(d.ocrState=="queued")"В очереди · ожидает сети" else "Распознаётся…") else if(d.ocrState=="failed")"Распознавание прервано" else if(d.extraction?.pages?.any{it.status!="ok"}==true)"Есть неразборчивые страницы" else if(d.reviewed)"Реквизиты подтверждены" else if(d.extraction!=null)"Нужно проверить данные" else "Сохранён · не распознан")
         }
@@ -460,10 +460,35 @@ class MainActivity:ComponentActivity(){
         }}}
     }
     HorizontalDivider(color=Line)
-    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){Eyebrow(selected?.format(DateTimeFormatter.ofPattern("d MMMM",Ru)) ?: "Ближайшие задачи");TextButton({onAdd(selected)}){Text("+ Добавить")}}
-    val filtered=tasks.filter{selected==null || it.due!=null && Instant.ofEpochMilli(it.due).atZone(ZoneId.systemDefault()).toLocalDate()==selected}.sortedWith(compareBy<Task>{it.done}.thenBy{it.due ?: Long.MAX_VALUE})
-    if(filtered.isEmpty())Caption("На этот день задач нет. Добавьте следующую небольшую заботу о себе.")
-    filtered.forEach{t->Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){Checkbox(t.done,{onToggle(t)});Column(Modifier.weight(1f).clickable{onEdit(t)}.padding(top=8.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){Text(t.title,style=MaterialTheme.typography.titleMedium,color=if(t.done)Muted else Ink);Caption("${t.person} · ${t.whenText()}");if(t.remind && !t.done)Text(reminderLabel(t,permissions.first,permissions.second),style=MaterialTheme.typography.bodySmall,color=Terra)};IconButton({onEdit(t)}){Icon(Icons.Outlined.ChevronRight,"Открыть задачу",tint=Muted)}}}
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){Eyebrow(selected?.format(DateTimeFormatter.ofPattern("d MMMM",Ru)) ?: "Все задачи");TextButton({onAdd(selected)}){Text("+ Добавить")}}
+    val sections=calendarTaskSections(tasks,selected)
+    if(sections.dated.isEmpty())Caption(if(selected!=null)"На этот день задач нет." else "Задач с назначенной датой пока нет.")
+    sections.dated.forEach{t->CalendarTaskRow(t,permissions,onEdit,onToggle)}
+    var undatedExpanded by rememberSaveable{mutableStateOf(true)}
+    HorizontalDivider(color=Line)
+    TextButton({undatedExpanded=!undatedExpanded},modifier=Modifier.fillMaxWidth(),contentPadding=PaddingValues(vertical=8.dp)){
+        Text("Без даты · ${sections.undated.size}",Modifier.weight(1f),textAlign=TextAlign.Start)
+        Icon(if(undatedExpanded)Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,if(undatedExpanded)"Свернуть задачи без даты" else "Показать задачи без даты")
+    }
+    if(undatedExpanded){
+        if(sections.undated.isEmpty())Caption("Задач без даты пока нет.")
+        else{
+            Caption("Откройте задачу, чтобы назначить дату.")
+            sections.undated.forEach{t->CalendarTaskRow(t,permissions,onEdit,onToggle)}
+        }
+    }
+}
+
+@Composable private fun CalendarTaskRow(t:Task,permissions:Pair<Boolean,Boolean>,onEdit:(Task)->Unit,onToggle:(Task)->Unit){
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.Top){
+        Checkbox(t.done,{onToggle(t)})
+        Column(Modifier.weight(1f).clickable{onEdit(t)}.padding(top=8.dp,bottom=12.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+            Text(t.title,style=MaterialTheme.typography.titleMedium,color=if(t.done)Muted else Ink)
+            Caption("${t.person} · ${t.whenText()}")
+            if(t.remind && !t.done)Text(reminderLabel(t,permissions.first,permissions.second),style=MaterialTheme.typography.bodySmall,color=Terra)
+        }
+        IconButton({onEdit(t)}){Icon(Icons.Outlined.ChevronRight,"Открыть задачу",tint=Muted)}
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

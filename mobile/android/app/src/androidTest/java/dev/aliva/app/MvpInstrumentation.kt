@@ -28,6 +28,24 @@ class MvpInstrumentation:Instrumentation(){
             val uri=FileProvider.getUriForFile(c,"${c.packageName}.files",file)
             val first=store.import(uri,"Test");val original=store.original(first).readBytes()
             check(store.import(uri,"Test").id==first.id){"duplicate must not create another document"}
+            check(first.pages.isEmpty() && store.pageCount(first)==1){"legacy photos must show one page without migration"}
+            check(store.pageCount(Document(name="Empty draft",filename="",mime="image/jpeg",hash="",draft=true))==0)
+            check(listOf(1,2,5,11,21,22).map(::pageCountLabel)==listOf("1 страница","2 страницы","5 страниц","11 страниц","21 страница","22 страницы"))
+            val timezone=java.time.ZoneId.of("Europe/Moscow")
+            val selectedDay=java.time.LocalDate.of(2026,12,7)
+            val undated=Task(title="Undated")
+            val completedUndated=Task(title="Completed undated",done=true)
+            val sameDay=Task(title="At local midnight",due=java.time.Instant.parse("2026-12-06T21:30:00Z").toEpochMilli())
+            val otherDay=Task(title="Another day",due=java.time.Instant.parse("2026-12-08T09:00:00Z").toEpochMilli())
+            val calendarTasks=listOf(completedUndated,otherDay,undated,sameDay)
+            val selectedSections=calendarTaskSections(calendarTasks,selectedDay,timezone)
+            check(selectedSections.dated==listOf(sameDay))
+            check(selectedSections.undated==listOf(undated,completedUndated)){"undated tasks stay visible for any selected day"}
+            check(calendarTaskSections(calendarTasks,selectedDay.plusDays(3),timezone).let{it.dated.isEmpty() && it.undated==selectedSections.undated})
+            check(calendarTaskSections(calendarTasks,null,timezone).let{it.dated==listOf(sameDay,otherDay) && (it.dated+it.undated).map{t->t.id}.distinct().size==4})
+            val scheduled=undated.copy(due=sameDay.due)
+            check(calendarTaskSections(listOf(scheduled),selectedDay,timezone).let{it.dated==listOf(scheduled) && it.undated.isEmpty()})
+
             val other=store.import(uri,"Family Test");check(other.id!=first.id){"profiles must not share document records"}
             val reopened=Store(c);reopened.load();check(reopened.state.value.documents.any{it.id==first.id}){"document must survive reload"}
             val localRecognition=Recognition(c)
@@ -114,8 +132,11 @@ class MvpInstrumentation:Instrumentation(){
                 repeat(2){i->val page=pdf.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(300,400,i+1).create());page.canvas.drawText("Synthetic page ${i+1}",20f,50f,android.graphics.Paint().apply{textSize=18f});pdf.finishPage(page)}
                 pdfFile.outputStream().use{pdf.writeTo(it)}
             }finally{pdf.close()}
+            val legacyPdf=store.import(FileProvider.getUriForFile(c,"${c.packageName}.files",pdfFile),"Legacy PDF Test")
+            check(legacyPdf.pages.isEmpty() && store.pageCount(legacyPdf)==2 && store.pages(legacyPdf).size==2){"legacy PDF must count actual pages"}
+            store.deleteDocument(legacyPdf)
             store.addPages(draft.id,FileProvider.getUriForFile(c,"${c.packageName}.files",pdfFile))
-            check(doc().pages.size==4 && doc().pages[2].pdfIndex==0 && doc().pages[3].pdfIndex==1)
+            check(doc().pages.size==4 && store.pageCount(doc())==4 && doc().pages[2].pdfIndex==0 && doc().pages[3].pdfIndex==1)
             val pdfSource=File(c.filesDir,"documents/${doc().pages[2].filename}")
             store.removePage(draft.id,doc().pages[2].id);check(pdfSource.exists())
             store.finishDraft(draft.id,"Test");check(!doc().draft && doc().person=="Test")
@@ -192,7 +213,7 @@ class MvpInstrumentation:Instrumentation(){
             if(!account.exists)account.create("test-user","test-password-123")
             check(account.verify("test-user","test-password-123"));check(!account.verify("test-user","wrong-password"))
             check(!validDate("2026-02-30"));check(validDate("2026-12-04"));check(isoMillis("not a date")==null)
-            result.putString("stream","PASS: backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
+            result.putString("stream","PASS: legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
     private suspend fun liveCheck(){

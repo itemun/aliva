@@ -84,15 +84,29 @@ import java.time.*
     }
 }
 
+fun pageCountLabel(count:Int):String{
+    val noun=when{count%100 in 11..14->"страниц";count%10==1->"страница";count%10 in 2..4->"страницы";else->"страниц"}
+    return "$count $noun"
+}
+
+@Composable fun documentPageCount(d:Document):Int?{
+    val store=LocalContext.current.app().store
+    val immediate=when{d.pages.isNotEmpty()->d.pages.size;d.filename.isBlank()->0;d.mime!="application/pdf"->1;else->null}
+    var count by remember(d.id,d.revision,d.filename,d.pages){mutableStateOf(immediate)}
+    LaunchedEffect(d.id,d.revision,d.filename,d.pages){
+        if(immediate==null)count=withContext(Dispatchers.IO){runCatching{store.pageCount(d)}.getOrNull()}
+    }
+    return count
+}
+
 @Composable fun OriginalCard(d:Document,onOpen:()->Unit){
-    val c=LocalContext.current;var pages by remember(d.id,d.revision){mutableStateOf(d.pages.size.takeIf{it>0})}
-    LaunchedEffect(d.id,d.revision){pages=withContext(Dispatchers.IO){runCatching{c.app().store.pages(d).size}.getOrNull()}}
+    val pages=documentPageCount(d)
     Panel{
         Row(horizontalArrangement=Arrangement.spacedBy(16.dp),verticalAlignment=Alignment.CenterVertically){
             DocumentPreview(d,Modifier.width(96.dp).height(136.dp),pageIndex=d.pages.firstOrNull()?.pdfIndex ?: 0,onOpen=onOpen)
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)){
                 Text("Оригинал документа",style=MaterialTheme.typography.titleMedium)
-                Caption(pages?.let{"Страниц: $it"} ?: "Оригинал")
+                Caption(pages?.let{pageCountLabel(it)} ?: "Количество страниц не определено")
                 Caption("Сохранён на телефоне")
             }
         }

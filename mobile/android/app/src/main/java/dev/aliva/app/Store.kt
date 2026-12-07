@@ -117,10 +117,14 @@ class Store(val context:Context) {
     private fun deleteUnused(filename:String){
         if(state.value.documents.none{d->d.pages.any{it.filename==filename} || d.pages.isEmpty() && d.filename==filename})File(context.filesDir,"documents/$filename").delete()
     }
+    fun pageCount(d:Document):Int{
+        if(d.pages.isNotEmpty())return d.pages.size
+        if(d.filename.isBlank())return 0
+        return if(d.mime=="application/pdf")android.os.ParcelFileDescriptor.open(original(d),android.os.ParcelFileDescriptor.MODE_READ_ONLY).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else 1
+    }
     fun pages(d:Document):List<DocumentPage>{
         if(d.pages.isNotEmpty())return d.pages
-        if(d.filename.isBlank())return emptyList()
-        val count=if(d.mime=="application/pdf")android.os.ParcelFileDescriptor.open(original(d),android.os.ParcelFileDescriptor.MODE_READ_ONLY).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else 1
+        val count=pageCount(d)
         return (0 until count).map{DocumentPage(id="${d.id}-page-$it",filename=d.filename,mime=d.mime,hash=d.hash,pdfIndex=it)}
     }
     suspend fun createDraft():Document{

@@ -23,10 +23,10 @@ import java.time.*
 @OptIn(ExperimentalLayoutApi::class)
 @Composable fun TaskDateTimeDialog(due:Long?,dateOnly:Boolean,requireTime:Boolean=false,onDismiss:()->Unit,onSelect:(Long?,Boolean)->Unit){
     val initial=due?.let{Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault())} ?: ZonedDateTime.now().plusDays(1).withHour(10).withMinute(0)
-    var date by remember{mutableStateOf(initial.toLocalDate())}
-    var withTime by remember{mutableStateOf(requireTime || due!=null && !dateOnly)}
-    var hour by remember{mutableStateOf((if(dateOnly)10 else initial.hour).toString().padStart(2,'0'))}
-    var minute by remember{mutableStateOf((if(dateOnly)0 else initial.minute).toString().padStart(2,'0'))}
+    var date by rememberSaveable{mutableStateOf(initial.toLocalDate())}
+    var withTime by rememberSaveable{mutableStateOf(requireTime || due!=null && !dateOnly)}
+    var hour by rememberSaveable{mutableStateOf((if(dateOnly)10 else initial.hour).toString().padStart(2,'0'))}
+    var minute by rememberSaveable{mutableStateOf((if(dateOnly)0 else initial.minute).toString().padStart(2,'0'))}
     val valid= !withTime || hour.toIntOrNull() in 0..23 && minute.toIntOrNull() in 0..59
     AlertDialog(onDismissRequest=onDismiss,title={Text("Дата и время",style=MaterialTheme.typography.titleLarge)},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){

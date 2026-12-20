@@ -44,7 +44,7 @@ export function validateResult(value,expectedPages){
       return {title,date:date(t.date),evidence,sourcePage};
     }
     return {title,date:date(t.date),evidence};
-  }).filter((t,i,all)=>all.findIndex(other=>normalize(other.title)===normalize(t.title)&&normalize(other.evidence)===normalize(t.evidence))===i);
+  }).filter((t,i,all)=>all.findIndex(other=>normalize(other.title)===normalize(t.title)&&normalize(other.evidence)===normalize(t.evidence)&&other.date===t.date)===i);
   return {title,date:date(value.date),category,summary:str(value.summary,3000),text,tasks,...(pages?{pages}:{})};
 }
 export function validateInput(value){

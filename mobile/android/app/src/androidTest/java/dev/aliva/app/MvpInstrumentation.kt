@@ -37,6 +37,9 @@ class MvpInstrumentation:Instrumentation(){
             check(store.import(uri,"Test").id==first.id){"duplicate must not create another document"}
             check(first.pages.isEmpty() && store.pageCount(first)==1){"legacy photos must show one page without migration"}
             check(store.pageCount(Document(name="Empty draft",filename="",mime="image/jpeg",hash="",draft=true))==0)
+            val inherited=store.createDraft("Family Test")
+            check(inherited.person=="Family Test" && store.discardEmptyDraft(inherited.id))
+            release111Checks(store,first)
             val abandoned=store.createDraft()
             check(!abandoned.hasDraftContent())
             store.updateDraftMetadata(abandoned.id,"Я","   ")
@@ -56,7 +59,10 @@ class MvpInstrumentation:Instrumentation(){
             store.deleteDocument(ownerDraft)
             val pageDraft=store.createDraft()
             check(!pageDraft.hasDraftContent()) // Stale UI snapshot before the import completes.
-            store.addPages(pageDraft.id,uri)
+            val conflict=runCatching{store.addPages(pageDraft.id,uri)}.exceptionOrNull()
+            check(conflict is DuplicateOriginal && conflict.existing.id==first.id)
+            check(store.state.value.documents.first{it.id==pageDraft.id}.pages.isEmpty())
+            store.addPages(pageDraft.id,uri,approvedDuplicate=conflict.digest)
             check(!store.discardEmptyDraft(pageDraft.id)){"a newly imported page must not be discarded by stale UI"}
             val draftFile=store.original(store.state.value.documents.first{it.id==pageDraft.id})
             check(draftFile.exists())
@@ -72,6 +78,9 @@ class MvpInstrumentation:Instrumentation(){
             val sameDay=Task(title="At local midnight",due=java.time.Instant.parse("2026-12-06T21:30:00Z").toEpochMilli())
             val otherDay=Task(title="Another day",due=java.time.Instant.parse("2026-12-08T09:00:00Z").toEpochMilli())
             val calendarTasks=listOf(completedUndated,otherDay,undated,sameDay)
+            val jan=otherDay.copy(id="jan",due=java.time.Instant.parse("2026-12-31T21:30:00Z").toEpochMilli())
+            val january=calendarTaskSections(calendarTasks+jan,null,timezone,java.time.YearMonth.of(2027,1))
+            check(january.dated==listOf(jan) && january.undated==listOf(undated,completedUndated))
             val selectedSections=calendarTaskSections(calendarTasks,selectedDay,timezone)
             check(selectedSections.dated==listOf(sameDay))
             check(selectedSections.undated==listOf(undated,completedUndated)){"undated tasks stay visible for any selected day"}
@@ -92,6 +101,9 @@ class MvpInstrumentation:Instrumentation(){
                 localRecognition.configure("https://example.test","synthetic-code")
                 prefs.edit().remove("ruDefault").commit()
                 check(Recognition(c).url=="https://example.test")
+                check(runCatching{localRecognition.checkConnection("http://invalid.test","different-code")}.isFailure)
+                check(runCatching{localRecognition.checkConnection("https://invalid.test","")}.isFailure)
+                check(Recognition(c).let{it.url=="https://example.test" && it.token=="synthetic-code"})
                 localRecognition.configure(savedUrl,"")
                 check(runCatching{localRecognition.recognizePage(first,store.pages(first).first(),java.util.UUID.randomUUID().toString())}.isFailure){"recognition must require separate configuration"}
             }finally{localRecognition.configure(savedUrl,savedToken)}
@@ -179,7 +191,9 @@ class MvpInstrumentation:Instrumentation(){
             store.addPages(draft.id,FileProvider.getUriForFile(c,"${c.packageName}.files",pdfFile))
             check(doc().pages.size==4 && store.pageCount(doc())==4 && doc().pages[2].pdfIndex==0 && doc().pages[3].pdfIndex==1)
             val pdfSource=File(c.filesDir,"documents/${doc().pages[2].filename}")
+            check(doc().pages[2].sharesPdf(doc().pages))
             store.removePage(draft.id,doc().pages[2].id);check(pdfSource.exists())
+            check(doc().pages.none{it.sharesPdf(doc().pages)})
             store.finishDraft(draft.id,"Test");check(!doc().draft && doc().person=="Test")
             val rev=doc().revision
             val e=Extraction(title="Combined report",text="One\nTwo",pages=listOf(PageText(1,"One"),PageText(2,"Two")),tasks=listOf(SuggestedTask("Follow up",evidence="Two",sourcePage=2)))
@@ -201,6 +215,7 @@ class MvpInstrumentation:Instrumentation(){
             store.setOcrState(draft.id,"old-job","failed","stale error")
             check(doc().ocrState=="queued")
             store.setOcrState(draft.id,"new-job","failed","Synthetic interrupted job")
+            photoBytes(android.graphics.Color.MAGENTA)
             val resultDoc=store.createDraft();store.addPages(resultDoc.id,photoUri());store.finishDraft(resultDoc.id,"Test","Result")
             val ownerTask=store.saveTask(Task(title="Owner change test",person="Test"))
             store.linkResult(resultDoc.id,ownerTask.id,false)
@@ -258,8 +273,48 @@ class MvpInstrumentation:Instrumentation(){
             if(!account.exists)account.create("test-user","test-password-123")
             check(account.verify("test-user","test-password-123"));check(!account.verify("test-user","wrong-password"))
             check(!validDate("2026-02-30"));check(validDate("2026-12-04"));check(isoMillis("not a date")==null)
-            result.putString("stream","PASS: 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
+            result.putString("stream","PASS: 0.1.11 dates, ownership safeguards, duplicate import, month, settings; 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
+    }
+    private suspend fun release111Checks(store:Store,first:Document){
+        val initial=store.state.value
+        val src=first.copy(id="two-visits",person="A")
+        val result=first.copy(id="visit-result",person="A")
+        val dates=listOf("2026-12-14","2027-01-15")
+        val visits=dates.map{SuggestedTask("Контроль",it,"Контроль 14 декабря и 15 января",1)}
+        val imported=visits.map{Task(title=it.title,person="A",documentId=src.id,due=isoMillis(it.date!!),dateOnly=true,
+            evidence=it.evidence,suggestionId=it.key())}
+        fun doc()=store.state.value.documents.first{it.id==src.id}
+        fun links()=store.state.value.ownerLinks(doc())
+        suspend fun assign(person:String,choice:OwnerChoice?=null,confirmed:OwnerLinks?=null)=
+            store.confirm(src.id,"Visits","",person,"План",emptyList(),choice,confirmed)
+        try{
+            store.change{it.copy(documents=it.documents+src+result)}
+            val collided=visits.reversed().map{it.copy(identity=visits.first().key())}
+            check(collided.separateVisits().map{it.key()}==visits.reversed().map{it.key()})
+            val extraction=Extraction(title="Visits",tasks=visits)
+            store.saveExtraction(src.id,extraction)
+            check(store.confirm(src.id,"Visits","","A","План",imported+imported)==2)
+            check(store.confirm(src.id,"Visits","","A","План",imported)==0)
+            store.saveExtraction(src.id,extraction.copy(tasks=visits.reversed()))
+            check(doc().extraction!!.tasks.map{it.key()}==visits.reversed().map{it.key()})
+            visits.forEachIndexed{i,v->check(store.state.value.taskForSuggestion(src.id,v)?.id==imported[i].id)}
+            val old=Library(tasks=imported.map{it.copy(suggestionId=null)})
+            visits.forEachIndexed{i,v->check(old.taskForSuggestion(src.id,v)?.id==imported[i].id)}
+            store.saveGroup(null,"Visit","A","2026-12-14",setOf(src.id,result.id))
+            val stale=links()
+            store.linkResult(result.id,imported.first().id,true)
+            check(runCatching{assign("B")}.isFailure)
+            check(runCatching{assign("B",OwnerChoice.TRANSFER_TASKS,stale)}.isFailure)
+            check(doc().person=="A" && links().tasks.size==2 && links().results==setOf(result.id))
+            assign("B",OwnerChoice.TRANSFER_TASKS,links())
+            check(doc().groupId==null && doc().person=="B" && links().results.isEmpty())
+            check(store.state.value.tasks.count{it.documentId==src.id && it.person=="B"}==2)
+            check(store.state.value.documents.first{it.id==result.id}.resultForTaskId==null)
+            assign("A",OwnerChoice.KEEP_TASKS,links())
+            check(doc().person=="A" && !links().connected)
+            check(store.state.value.tasks.count{it.person=="B" && it.documentId==null && it.evidence.isEmpty() && it.suggestionId==null && it.id in imported.map{t->t.id}}==2)
+        }finally{store.change{initial}}
     }
     private suspend fun resumeCheck(){
         val c=targetContext
@@ -372,8 +427,11 @@ class MvpInstrumentation:Instrumentation(){
     private suspend fun largeCheck(){
         val c=targetContext
         val store=c.app().store
-        val file=File(c.cacheDir,"camera/boundary.pdf")
-        val backup=File(c.cacheDir,"camera/boundary.zip")
+        // The source and destination stand in for user-selected external files.
+        // Android may evict cacheDir during the 100 MiB copy on small test devices.
+        val fixtureDir=File(c.filesDir,"documents").apply{mkdirs()}
+        val file=File.createTempFile("boundary-", ".pdf",fixtureDir)
+        val backup=File.createTempFile("boundary-", ".zip",fixtureDir)
         fun uri(f:File)=FileProvider.getUriForFile(c,"${c.packageName}.files",f)
         val draft=store.createDraft()
         fun doc()=store.state.value.documents.first{it.id==draft.id}
@@ -385,6 +443,7 @@ class MvpInstrumentation:Instrumentation(){
             java.io.RandomAccessFile(file,"rw").use{it.setLength(MAX_ORIGINAL_BYTES+1)}
             check(runCatching{store.addPages(draft.id,uri(file))}.exceptionOrNull()?.message?.contains("100 МБ")==true)
             check(doc().pages.size==13)
+            file.delete()
             store.finishDraft(draft.id,"Synthetic")
             for(invalid in listOf(emptySet(),setOf(0),setOf(14))){
                 check(runCatching{store.beginOcr(draft.id,"invalid",selection=invalid)}.isFailure)

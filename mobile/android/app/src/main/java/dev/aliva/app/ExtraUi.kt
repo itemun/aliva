@@ -54,7 +54,7 @@ fun reminderLabel(task:Task,allowed:Boolean,precise:Boolean):String=when{
     DisposableEffect(pending){val captured=pending;onDispose{captured?.close()}}
     Panel{
         Eyebrow("Резервная копия")
-        Caption("Сохраните документы, расшифровки, обследования и задачи одним ZIP-файлом. Пароль и код распознавания в него не входят. Копия без шифрования — выбирайте своё защищённое хранилище.")
+        Caption("Сохраните документы, расшифровки, обследования и задачи одним ZIP-файлом. PDF входят целиком, включая исключённые страницы. Пароль и код распознавания в копию не входят. Копия без шифрования — выбирайте своё защищённое хранилище.")
         if(last>0)Caption("Последняя копия: ${dayText(last)}")else Caption("Резервная копия ещё не создавалась")
         Primary(if(busy)"Обрабатываем копию…" else "Сохранить резервную копию",!busy){export.launch("aliva-${LocalDate.now()}.zip")}
         OutlinedButton({restore.launch(arrayOf("application/zip","application/octet-stream","application/x-zip-compressed"))},Modifier.fillMaxWidth(),enabled=!busy){Text("Восстановить из копии")}

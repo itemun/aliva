@@ -122,3 +122,11 @@ test('hourly budget pauses submissions, keeps completed pages accessible and res
   assert.equal((await post(next))[0],202);
   assert.equal(calls,61);
 });
+
+test('keep both follow-ups in one quote, dropping only the same date',()=>{
+ const evidence='Контрольный визит 20 января и 20 июня 2027 г.';
+ const tasks=['2027-01-20','2027-06-20','2027-01-20'].map(date=>({date,title:'Контрольный визит',evidence,sourcePage:1}));
+ const expected=tasks.slice(0,2).map(t=>t.date);
+ assert.deepEqual(validateResult({...raw,pages:[{page:1,text:evidence,status:'ok'}],tasks},1).tasks.map(t=>t.date),expected);
+ assert.deepEqual(validateResult({...legacyResult,text:evidence,tasks}).tasks.map(t=>t.date),expected);
+});

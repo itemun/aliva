@@ -20,15 +20,38 @@ import java.util.UUID
 @Serializable data class PageText(val page:Int,val text:String,val status:String="ok",val detail:PageDetail?=null)
 @Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
 @Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
-@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null)
+@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null,val draftOwner:String="Я")
 @Serializable data class Task(val id:String=UUID.randomUUID().toString(),val title:String,val person:String="Я",val due:Long?=null,val remind:Boolean=false,val done:Boolean=false,val documentId:String?=null,val evidence:String="",val notifiedAt:Long?=null,val dateOnly:Boolean=false,val suggestionId:String?=null)
 @Serializable data class ExamGroup(val id:String=UUID.randomUUID().toString(),val name:String,val person:String="Я",val date:String="")
 @Serializable data class Library(val documents:List<Document> = emptyList(),val tasks:List<Task> = emptyList(),val groups:List<ExamGroup> = emptyList())
 fun Document.hasDraftContent(name:String=this.name,person:String=this.person)=
     pages.isNotEmpty() || filename.isNotBlank() || (name.isNotBlank() && name.trim()!="Новое исследование") ||
-        person.trim()!="Я" || date.isNotBlank() || extraction!=null || groupId!=null || resultForTaskId!=null || reviewed || metadataConfirmed
+        person.trim()!=draftOwner || date.isNotBlank() || extraction!=null || groupId!=null || resultForTaskId!=null || reviewed || metadataConfirmed
 fun SuggestedTask.key():String=identity ?: MessageDigest.getInstance("SHA-256").digest((title+"\u0000"+evidence+"\u0000"+date.orEmpty()).toByteArray()).joinToString(""){"%02x".format(it)}
-fun Library.taskForSuggestion(documentId:String,s:SuggestedTask):Task?=tasks.firstOrNull{it.documentId==documentId && (it.suggestionId==s.key() || it.suggestionId==null && it.title==s.title && it.evidence==s.evidence)}
+// Older re-recognition could copy one identity to several dates in the same quote.
+// Fall back to the date-bearing key only for collisions, preserving legitimate renamed tasks.
+internal fun List<SuggestedTask>.separateVisits():List<SuggestedTask>{
+    if(none{it.identity!=null})return this
+    val ambiguous=groupBy{it.key()}.filterValues{visits->visits.any{it.date!=visits.first().date}}.keys
+    return if(ambiguous.isEmpty())this else map{if(it.identity in ambiguous)it.copy(identity=null)else it}
+}
+private fun Task.matchesLegacy(title:String,evidence:String,due:Long?) =
+    suggestionId==null && this.title==title && this.evidence==evidence && this.due==due
+
+fun Library.taskForSuggestion(documentId:String,s:SuggestedTask):Task?=tasks.firstOrNull{
+    it.documentId==documentId && (it.suggestionId==s.key() || it.matchesLegacy(s.title,s.evidence,isoMillis(s.date.orEmpty())))
+}
+
+enum class OwnerChoice { KEEP_TASKS, TRANSFER_TASKS }
+data class OwnerLinks(val tasks:Set<String>,val results:Set<String>,val groupId:String?,val resultFor:String?){
+    val connected get()=tasks.isNotEmpty() || groupId!=null || resultFor!=null
+}
+fun Library.ownerLinks(d:Document):OwnerLinks{
+    val ids=tasks.filter{it.documentId==d.id}.map{it.id}.toSet()
+    return OwnerLinks(ids,documents.filter{it.resultForTaskId in ids}.map{it.id}.toSet(),d.groupId,d.resultForTaskId)
+}
+class DuplicateOriginal(val existing:Document,val digest:String):Exception("Этот файл уже есть в другом документе")
+
 private fun Library.cleanGroups()=copy(groups=groups.filter{g->documents.any{it.groupId==g.id}})
 
 val json = Json { ignoreUnknownKeys=true; encodeDefaults=true }
@@ -108,7 +131,7 @@ class Store(val context:Context) {
             saved=if(previous!=null && previous.documentId!=task.documentId)task.copy(evidence="",suggestionId=null) else task
             if(previous!=null && previous.documentId==saved.documentId && saved.evidence==previous.evidence && saved.suggestionId==null){
                 if(previous.suggestionId!=null)saved=saved.copy(suggestionId=previous.suggestionId)
-                val source=library.documents.firstOrNull{it.id==previous.documentId}?.extraction?.tasks?.firstOrNull{it.title==previous.title && it.evidence==previous.evidence}
+                val source=library.documents.firstOrNull{it.id==previous.documentId}?.extraction?.tasks?.separateVisits()?.singleOrNull{previous.matchesLegacy(it.title,it.evidence,isoMillis(it.date.orEmpty()))}
                 if(source!=null && saved.suggestionId==null)saved=saved.copy(suggestionId=source.key())
             }
             require(saved.documentId==null || library.documents.any{it.id==saved.documentId && it.person==saved.person}){"Документ-основание больше недоступен"}
@@ -128,12 +151,19 @@ class Store(val context:Context) {
         if(d.id!=id)d else {
             check(jobId==null || d.ocrJobId==jobId){"Запрос больше не актуален"}
             check(expectedRevision==null || d.revision==expectedRevision){"Страницы изменились. Запустите распознавание ещё раз."}
+            // A repeated quote can contain several visits. Never borrow another date's identity.
+            val remaining=d.extraction?.tasks.orEmpty().separateVisits().toMutableList()
             val tasks=e.tasks.map{n->
-                val candidates=d.extraction?.tasks.orEmpty().filter{it.evidence.trim()==n.evidence.trim()}
-                val old=candidates.firstOrNull{it.title==n.title} ?: candidates.singleOrNull()
-                if(old!=null)n.copy(identity=old.key())else n
+                val candidates=remaining.filter{it.date==n.date && it.evidence.trim()==n.evidence.trim()}
+                val old=candidates.firstOrNull{it.title==n.title} ?: candidates.singleOrNull()?.takeIf{
+                    e.tasks.count{next->next.date==n.date && next.evidence.trim()==n.evidence.trim()}==1
+                }
+                if(old!=null){
+                    remaining.remove(old)
+                    n.copy(identity=old.key())
+                }else n
             }
-            d.copy(extraction=e.copy(tasks=tasks),metadataConfirmed=d.metadataConfirmed || d.reviewed,reviewed=false,recognizedRevision=d.revision,ocr=null,ocrState="",ocrJobId=null,ocrError="")
+            d.copy(extraction=e.copy(tasks=tasks.separateVisits()),metadataConfirmed=d.metadataConfirmed || d.reviewed,reviewed=false,recognizedRevision=d.revision,ocr=null,ocrState="",ocrJobId=null,ocrError="")
         }
     })}}
     private fun deleteUnused(filename:String){
@@ -149,8 +179,9 @@ class Store(val context:Context) {
         val count=pageCount(d)
         return (0 until count).map{DocumentPage(id="${d.id}-page-$it",filename=d.filename,mime=d.mime,hash=d.hash,pdfIndex=it)}
     }
-    suspend fun createDraft():Document{
-        val d=Document(name="Новое исследование",filename="",mime="image/jpeg",hash="",draft=true)
+    suspend fun createDraft(owner:String="Я"):Document{
+        require(owner.isNotBlank())
+        val d=Document(person=owner,draftOwner=owner,name="Новое исследование",filename="",mime="image/jpeg",hash="",draft=true)
         change{it.copy(documents=it.documents+d)};return d
     }
     /** Re-check under the write lock: a page imported meanwhile must never be discarded. */
@@ -164,7 +195,7 @@ class Store(val context:Context) {
         return removed
     }
     private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1,ocr=null,ocrState="",ocrJobId=null,ocrError="")
-    suspend fun addPages(id:String,uri:Uri,replaceId:String?=null)=withContext(Dispatchers.IO){
+    suspend fun addPages(id:String,uri:Uri,replaceId:String?=null,approvedDuplicate:String?=null)=withContext(Dispatchers.IO){
         val resolver=context.contentResolver;val mime=resolver.getType(uri) ?: ""
         require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются фото JPEG, PNG, WebP и PDF"}
         val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
@@ -183,6 +214,11 @@ class Store(val context:Context) {
                 require(count>0){"В файле нет страниц"}
                 require(replacement==null || count==1){"Для пересъёмки выберите одну страницу"}
                 if(replacement==null && current.any{it.hash==hash})error("Этот файл уже добавлен в документ")
+                if(replacement==null && approvedDuplicate!=hash){
+                    val match=library.documents.firstOrNull{other->other.id!=id &&
+                        (other.hash==hash || other.pages.any{it.hash==hash})}
+                    if(match!=null)throw DuplicateOriginal(match,hash)
+                }
                 val added=(0 until count).map{DocumentPage(filename=file.name,mime=mime,hash=hash,pdfIndex=it)}
                 if(replacement!=null){removed=current[replacement].filename;current[replacement]=added.single()}else current.addAll(added)
                 library.copy(documents=library.documents.map{if(it.id==id)revised(d,current)else it})
@@ -205,21 +241,34 @@ class Store(val context:Context) {
             revised(d,list.filterNot{it.id==pageId})
         }})};removed?.let{deleteUnused(it)}
     }
-    suspend fun updateDraftMetadata(id:String,person:String,name:String){require(person.isNotBlank());change{library->library.copy(documents=library.documents.map{if(it.id==id && it.draft)it.copy(name=name.trim().ifBlank{"Новое исследование"},person=person.trim())else it})}}
+    suspend fun updateDraftMetadata(id:String,person:String,name:String){require(person.isNotBlank());change{library->library.copy(documents=library.documents.map{if(it.id==id && it.draft){check(it.person==person.trim() || !library.ownerLinks(it).connected){"Сначала измените связи документа"};it.copy(name=name.trim().ifBlank{"Новое исследование"},person=person.trim())}else it})}}
     suspend fun finishDraft(id:String,person:String,name:String?=null){require(person.isNotBlank());change{library->
         library.copy(documents=library.documents.map{d->if(d.id!=id)d else{
             require(d.pages.isNotEmpty() || d.filename.isNotBlank()){"Сначала добавьте страницу"}
+            check(d.person==person.trim() || (d.draft && !library.ownerLinks(d).connected)){"Измените владельца в карточке документа"}
             d.copy(metadataConfirmed=d.metadataConfirmed || (name?.trim()?.isNotBlank()==true && name.trim()!="Новое исследование"),draft=false,person=person.trim(),resultForTaskId=if(d.person==person.trim())d.resultForTaskId else null,name=name?.trim()?.ifBlank{d.name} ?: d.name,groupId=if(d.person==person.trim())d.groupId else null)
-        }},tasks=library.tasks.map{if(it.documentId==id)it.copy(person=person.trim())else it})
+        }})
     }}
 
-    suspend fun confirm(id:String,title:String,date:String,person:String,category:String,tasks:List<Task>):Int{
+    suspend fun confirm(id:String,title:String,date:String,person:String,category:String,tasks:List<Task>,
+                        choice:OwnerChoice?=null,confirmedLinks:OwnerLinks?=null):Int{
         var count=0
         change{library->
             val old=library.documents.firstOrNull{it.id==id} ?: error("Документ больше недоступен")
-            val accepted=library.tasks.map{if(it.documentId==id)it.copy(person=person)else it}.toMutableList()
+            val reassigning=old.person!=person
+            if(reassigning){
+                val links=library.ownerLinks(old)
+                check(!links.connected || (choice!=null && confirmedLinks==links)){"Проверьте связанные задачи и обследования перед сменой владельца"}
+            }
+            val accepted=library.tasks.map{task->
+                when{
+                    !reassigning || task.documentId!=id -> task
+                    choice==OwnerChoice.TRANSFER_TASKS -> task.copy(person=person)
+                    else -> task.copy(documentId=null,evidence="",suggestionId=null)
+                }
+            }.toMutableList()
             tasks.forEach{n->
-                val duplicate=accepted.any{it.documentId==id && (n.suggestionId!=null && it.suggestionId==n.suggestionId || it.evidence==n.evidence && it.title==n.title)}
+                val duplicate=accepted.any{it.documentId==id && (n.suggestionId!=null && it.suggestionId==n.suggestionId || it.matchesLegacy(n.title,n.evidence,n.due))}
                 if(!duplicate){accepted+=n.copy(documentId=id,person=person);count++}
             }
             library.copy(documents=library.documents.map{d->if(d.id==id)d.copy(name=title,date=date,person=person,category=category,reviewed=true,metadataConfirmed=true,resultForTaskId=if(old.person==person)old.resultForTaskId else null,groupId=if(old.person==person)d.groupId else null)else d},tasks=accepted).cleanGroups()

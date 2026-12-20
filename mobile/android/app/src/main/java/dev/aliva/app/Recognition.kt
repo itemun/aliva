@@ -36,9 +36,11 @@ class Recognition(private val c:Context){
         require(url.isBlank() || (url.startsWith("https://") && android.net.Uri.parse(url).host!=null)){"Нужен HTTPS-адрес отдельного сервера Aliva"}
         prefs.edit().putString("url",url.trim().trimEnd('/')).putString("token",token.trim()).apply()
     }
-    suspend fun checkConnection()=withContext(Dispatchers.IO){
-        check(configured){"Введите код доступа к серверу"}
-        val request=Request.Builder().url("$url/v1/status").header("Authorization","Bearer $token").build()
+    suspend fun checkConnection(url:String=this.url,token:String=this.token)=withContext(Dispatchers.IO){
+        val endpoint=url.trim().trimEnd('/')
+        require(endpoint.startsWith("https://") && android.net.Uri.parse(endpoint).host!=null){"Нужен HTTPS-адрес сервера Aliva"}
+        check(token.isNotBlank()){"Введите код доступа к серверу"}
+        val request=Request.Builder().url("$endpoint/v1/status").header("Authorization","Bearer "+token.trim()).build()
         val client=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).callTimeout(15,TimeUnit.SECONDS).build()
         client.newCall(request).execute().use{response->
             check(response.isSuccessful){if(response.code==401)"Проверьте код доступа к серверу" else "Сервер пока недоступен. Попробуйте позже"}

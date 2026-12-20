@@ -35,7 +35,7 @@ fun Document.displayDate():String=if(reviewed || metadataConfirmed)date else ext
 fun readableDate(value:String)=runCatching{LocalDate.parse(value).format(DateTimeFormatter.ofPattern("d MMM yyyy",Ru))}.getOrDefault(value)
 fun Document.dateLabel():String=displayDate().takeIf{it.isNotBlank()}?.let{readableDate(it)}
     ?: "Добавлен ${Instant.ofEpochMilli(created).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM",Ru))}"
-fun Task.whenText():String=due?.let{if(dateOnly)Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM · 'без времени'",Ru)) else dayText(it)} ?: "Без даты"
+fun Task.whenText():String=due?.let{if(dateOnly)Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM yyyy · 'без времени'",Ru)) else dayText(it)} ?: "Без даты"
 
 @Composable fun DateControl(value:String,label:String="Дата",onChange:(String)->Unit){
     var show by rememberSaveable{mutableStateOf(false)}
@@ -51,7 +51,7 @@ fun Task.whenText():String=due?.let{if(dateOnly)Instant.ofEpochMilli(it).atZone(
 
 @Composable fun AlivaDateDialog(value:String,onDismiss:()->Unit,onSelect:(String)->Unit){
     val initial=runCatching{LocalDate.parse(value)}.getOrDefault(LocalDate.now())
-    var day by remember{mutableStateOf(initial)}
+    var day by rememberSaveable{mutableStateOf(initial)}
     AlertDialog(onDismissRequest=onDismiss,containerColor=Paper,title={Text("Выберите дату",style=MaterialTheme.typography.titleLarge)},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)){
             CalendarPicker(day){day=it}
@@ -106,7 +106,7 @@ fun Task.whenText():String=due?.let{if(dateOnly)Instant.ofEpochMilli(it).atZone(
 }
 
 @Composable fun CalendarPicker(day:LocalDate,onChange:(LocalDate)->Unit){
-    var month by remember{mutableStateOf(YearMonth.from(day))}
+    var month by rememberSaveable{mutableStateOf(YearMonth.from(day))}
     Column(verticalArrangement=Arrangement.spacedBy(4.dp)){
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
                 IconButton({month=month.minusYears(1)}){Icon(Icons.Outlined.KeyboardDoubleArrowLeft,"Предыдущий год")}

@@ -1,6 +1,12 @@
 package dev.aliva.app
 
 import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.app.ActivityCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
@@ -48,6 +54,7 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
 @Composable fun PageEditor(d:Document,people:List<String>,busy:Boolean,onBack:()->Unit,onPhoto:(String?)->Unit,onFiles:()->Unit,onOpen:(Int)->Unit,onMove:(String,Int)->Unit,onRemove:(String)->Unit,onSave:(String,String,Boolean)->Unit,onDelete:()->Unit){
     val c=LocalContext.current
     var pages by remember(d.id,d.revision){mutableStateOf(d.pages)}
+    val pdfCounts=remember(pages){pages.filter{it.mime=="application/pdf"}.groupingBy{it.filename}.eachCount()}
     LaunchedEffect(d.id,d.revision){pages=withContext(Dispatchers.IO){runCatching{c.app().store.pages(d)}.getOrDefault(d.pages)}}
     var person by rememberSaveable(d.id){mutableStateOf(d.person)}
     var name by rememberSaveable(d.id){mutableStateOf(d.name)}
@@ -100,7 +107,7 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
                 Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
                     IconButton({onMove(p.id,-1)},enabled=!busy && !savingDraft && i>0){Icon(Icons.Outlined.ArrowUpward,"Страницу ${i+1} выше")}
                     IconButton({onMove(p.id,1)},enabled=!busy && !savingDraft && i<pages.lastIndex){Icon(Icons.Outlined.ArrowDownward,"Страницу ${i+1} ниже")}
-                    TextButton({remove=p.id},enabled=!busy && !savingDraft && (d.draft || pages.size>1)){Text("Удалить страницу")}
+                    TextButton({remove=p.id},enabled=!busy && !savingDraft && (d.draft || pages.size>1)){Text(if((pdfCounts[p.filename] ?: 0)>1)"Исключить страницу" else "Удалить страницу")}
                 }
             }
         }
@@ -125,19 +132,39 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
             }
         }
     }
-    remove?.let{id->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить страницу?")},text={Text("Остальные страницы и задачи сохранятся.")},confirmButton={TextButton({remove=null;onRemove(id)}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
+    remove?.let{id->
+        val exclude=pages.firstOrNull{it.id==id}?.let{it.sharesPdf(pages)}==true
+        AlertDialog(onDismissRequest={remove=null},
+            title={Text(if(exclude)"Исключить страницу?" else "Удалить страницу?")},
+            text={Text(if(exclude)"Страница исчезнет из просмотра в Aliva и не попадёт в следующее распознавание. В исходном PDF и резервной копии ZIP она останется. Предыдущая расшифровка может содержать её текст." else "Остальные страницы и задачи сохранятся.")},
+            confirmButton={TextButton({remove=null;onRemove(id)}){Text(if(exclude)"Исключить" else "Удалить")}},
+            dismissButton={TextButton({remove=null}){Text("Отмена")}})
+    }
 }
 
-@Composable fun CapturePages(d:Document,replaceId:String?,onDone:()->Unit,onSaved:()->Unit,onError:(String)->Unit){
+internal fun DocumentPage.sharesPdf(pages:List<DocumentPage>)=
+    mime=="application/pdf" && pages.any{it.id!=id && it.filename==filename}
+
+@Composable fun CapturePages(d:Document,replaceId:String?,onFiles:()->Unit,onDone:()->Unit,onSaved:()->Unit,onError:(String)->Unit){
     val c=LocalContext.current;val lifecycle=LocalLifecycleOwner.current;val scope=rememberCoroutineScope()
     var permitted by remember{mutableStateOf(ContextCompat.checkSelfPermission(c,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)}
-    val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){permitted=it}
+    var asked by rememberSaveable{mutableStateOf(false)}
+    val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){permitted=it;asked=true}
+    DisposableEffect(lifecycle){
+        val observer=LifecycleEventObserver{_,event->
+            if(event==Lifecycle.Event.ON_RESUME)
+                permitted=ContextCompat.checkSelfPermission(c,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED
+        }
+        lifecycle.lifecycle.addObserver(observer)
+        onDispose{lifecycle.lifecycle.removeObserver(observer)}
+    }
     var saving by remember{mutableStateOf(false)};var cameraReady by remember{mutableStateOf(false)};var failure by remember{mutableStateOf<String?>(null)}
     val capture=remember{ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()}
     val preview=remember{PreviewView(c).apply{implementationMode=PreviewView.ImplementationMode.COMPATIBLE;scaleType=PreviewView.ScaleType.FIT_CENTER}}
     BackHandler{if(!saving)onDone()}
-    LaunchedEffect(Unit){if(!permitted)permission.launch(Manifest.permission.CAMERA)}
+    LaunchedEffect(Unit){if(!permitted && !asked)permission.launch(Manifest.permission.CAMERA)}
     DisposableEffect(permitted){
+        cameraReady=false
         var provider:ProcessCameraProvider?=null;var disposed=false
         if(permitted){val future=ProcessCameraProvider.getInstance(c);future.addListener({if(!disposed)try{
             provider=future.get();val live=Preview.Builder().build().also{it.setSurfaceProvider(preview.surfaceProvider)}
@@ -149,9 +176,19 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
     }
     Surface(Modifier.fillMaxSize(),color=Cream){Column(Modifier.fillMaxSize().safeDrawingPadding().padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
         Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text(if(replaceId==null)"Страниц: ${d.pages.size}" else "Переснять страницу",style=MaterialTheme.typography.titleMedium);TextButton(onDone,enabled=!saving){Text("Готово")}}
-        if(permitted && failure==null)AndroidView(factory={preview},modifier=Modifier.fillMaxWidth().weight(1f))else Box(Modifier.weight(1f),contentAlignment=Alignment.Center){Column{Text(failure ?: "Разрешите камеру для съёмки страниц");TextButton({permission.launch(Manifest.permission.CAMERA)}){Text("Разрешить камеру")}}}
-        if(saving)Caption("Сохраняем страницу…")else Caption("Каждый снимок сохраняется. Завершите съёмку кнопкой «Готово».")
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceEvenly){
+        if(permitted && failure==null){
+            AndroidView(factory={preview},modifier=Modifier.fillMaxWidth().weight(1f))
+            if(saving)Caption("Сохраняем страницу…")else Caption("Каждый снимок сохраняется. Завершите съёмку кнопкой «Готово».")
+        }else Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.Center){
+            val settings=asked && !ActivityCompat.shouldShowRequestPermissionRationale(c as android.app.Activity,Manifest.permission.CAMERA)
+            Text(failure ?: if(settings)"Откройте настройки Aliva и разрешите доступ к камере." else "Разрешите камеру для съёмки страниц.")
+            if(!permitted)TextButton({
+                if(settings)c.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.fromParts("package",c.packageName,null)))
+                else permission.launch(Manifest.permission.CAMERA)
+            }){Text(if(settings)"Открыть настройки" else "Разрешить камеру")}
+            if(replaceId==null)TextButton(onFiles){Text("Добавить из файлов")}
+        }
+        if(permitted && failure==null)Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceEvenly){
             d.pages.lastOrNull()?.let{p->DocumentPreview(d.pageDocument(p),Modifier.width(48.dp).height(64.dp),pageIndex=p.pdfIndex){if(!saving)onDone()}} ?: Spacer(Modifier.width(48.dp))
             Button(onClick={
                 saving=true;capture.targetRotation=preview.display?.rotation ?: 0
@@ -176,6 +213,10 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
     var index by rememberSaveable(d.id){mutableStateOf(start)}
     var bitmap by remember{mutableStateOf<Bitmap?>(null)};var failure by remember{mutableStateOf<String?>(null)}
     var zoom by remember(index){mutableStateOf(1f)};var x by remember(index){mutableStateOf(0f)};var y by remember(index){mutableStateOf(0f)}
+    var confirmPdf by remember{mutableStateOf<DocumentPage?>(null)}
+    fun open(page:DocumentPage)=openOriginal(c,d.pageDocument(page),false){
+        android.widget.Toast.makeText(c,it,android.widget.Toast.LENGTH_LONG).show()
+    }
     LaunchedEffect(d.id,d.revision){try{pages=withContext(Dispatchers.IO){c.app().store.pages(d)}}catch(e:Exception){failure="Не удалось открыть оригинал"}}
     LaunchedEffect(pages,index){if(pages.isEmpty())return@LaunchedEffect;bitmap=null;failure=null;pages.getOrNull(index)?.let{p->
         bitmap=withContext(Dispatchers.IO){runCatching{
@@ -189,8 +230,14 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
         if(bitmap==null)failure="Не удалось прочитать страницу ${index+1}"
     }}
     Dialog(onDismissRequest=onClose,properties=DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)){
+        confirmPdf?.let{page->
+            AlertDialog(onDismissRequest={confirmPdf=null},title={Text("Открыть исходный PDF?")},
+                text={Text("Другое приложение получит весь PDF, включая страницы, которые вы исключили в Aliva.")},
+                confirmButton={TextButton({confirmPdf=null;open(page)}){Text("Открыть PDF")}},
+                dismissButton={TextButton({confirmPdf=null}){Text("Отмена")}})
+        }
         Surface(Modifier.fillMaxSize(),color=Cream){Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp).padding(bottom=48.dp)){
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text("Страница ${index+1} из ${pages.size}",Modifier.weight(1f));IconButton({pages.getOrNull(index)?.let{p->openOriginal(c,d.pageDocument(p),false){android.widget.Toast.makeText(c,it,android.widget.Toast.LENGTH_LONG).show()}}}){Icon(Icons.Outlined.OpenInNew,"Открыть исходный файл")};IconButton(onClose){Icon(Icons.Outlined.Close,"Закрыть просмотр")}}
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){Text("Страница ${index+1} из ${pages.size}",Modifier.weight(1f));IconButton({pages.getOrNull(index)?.let{p->if(p.mime=="application/pdf")confirmPdf=p else open(p)}}){Icon(Icons.Outlined.OpenInNew,"Открыть исходный файл")};IconButton(onClose){Icon(Icons.Outlined.Close,"Закрыть просмотр")}}
             Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().pointerInput(index){detectTransformGestures{_,pan,scale,_->zoom=(zoom*scale).coerceIn(1f,5f);x=if(zoom==1f)0f else (x+pan.x).coerceIn(-size.width*zoom,size.width*zoom);y=if(zoom==1f)0f else (y+pan.y).coerceIn(-size.height*zoom,size.height*zoom)}},contentAlignment=Alignment.Center){
                 bitmap?.let{Image(it.asImageBitmap(),"Страница ${index+1}",Modifier.fillMaxSize().graphicsLayer(scaleX=zoom,scaleY=zoom,translationX=x,translationY=y))}
                 if(failure!=null)Text(failure!!)else if(bitmap==null)CircularProgressIndicator()

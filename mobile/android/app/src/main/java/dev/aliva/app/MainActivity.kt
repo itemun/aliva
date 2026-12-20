@@ -97,7 +97,7 @@ class MainActivity:ComponentActivity(){
     var settings by rememberSaveable{mutableStateOf(false)};var taskEditor by remember{mutableStateOf<Task?>(if(initial=="task")Task(title="Записаться на повторный приём",due=isoMillis("2026-12-18"),remind=true,documentId="demo-doc")else null)}
     var busy by remember{mutableStateOf(false)};var error by remember{mutableStateOf<String?>(null)}
     val recognizingId=library.documents.firstOrNull{it.ocrBusy()}?.id
-    var person by rememberSaveable{mutableStateOf("Я")};var cloudConfirm by remember{mutableStateOf<Document?>(null)}
+    var person by rememberSaveable{mutableStateOf("Я")};var cloudConfirm by rememberSaveable{mutableStateOf<String?>(null)}
     var remove by remember{mutableStateOf<Document?>(null)}
     var grouping by remember{mutableStateOf(false)};var resultLink by remember{mutableStateOf(false)};var notice by remember{mutableStateOf<String?>(null)}
     var editingPages by rememberSaveable{mutableStateOf(false)}
@@ -152,19 +152,19 @@ class MainActivity:ComponentActivity(){
         }
     }}}){padding->
         val libraryVisible=!settings && current==null && tab=="documents"
-        Column(Modifier.padding(padding).fillMaxSize().imePadding().then(if(libraryVisible)Modifier else Modifier.verticalScroll(pageScroll)).padding(horizontal=24.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(22.dp)){
+        Column(Modifier.padding(padding).fillMaxSize().imePadding().then(if(libraryVisible || (editingPages && current!=null && !settings))Modifier else Modifier.verticalScroll(pageScroll)).padding(horizontal=24.dp).padding(bottom=24.dp),verticalArrangement=Arrangement.spacedBy(22.dp)){
             if(busy && recognizingId==null)Caption("Сохраняем изменения…")
             notice?.let{Panel{Text(it);TextButton({notice=null}){Text("Понятно")}}}
             when{
                 settings->SettingsScreen(onBack={settings=false},onLock=onLock,onError={error=it})
                 current!=null && editingPages->PageEditor(current,library.documents.map{it.person}+library.tasks.map{it.person},busy,onBack={editingPages=false;documentId=null},onPhoto={id->replacement=id;capturing=true},onFiles={chooseFiles(current.id)},onOpen={viewer=it},onMove={id,delta->runAction{store.movePage(current.id,id,delta)}},onRemove={id->runAction{store.removePage(current.id,id)}},onSave={owner,name,recognize->runAction{
-                    store.finishDraft(current.id,owner,name);editingPages=false;val saved=store.state.value.documents.first{it.id==current.id};if(recognize)cloudConfirm=saved else notice="Документ сохранён"
+                    store.finishDraft(current.id,owner,name);editingPages=false;val saved=store.state.value.documents.first{it.id==current.id};if(recognize)cloudConfirm=saved.id else notice="Документ сохранён"
                 }},onDelete={remove=current})
                 current!=null && review->ReviewScreen(current,people=library.documents.map{it.person}+library.tasks.map{it.person},showTasksInitially=initial=="review-tasks",saving=busy,onBack={review=false},onOriginal={viewer=0},onConfirm={title,date,p,category,tasks->
                     if(demo){preview=preview.copy(documents=preview.documents.map{if(it.id==current.id)it.copy(name=title,date=date,person=p,category=category,reviewed=true)else it},tasks=preview.tasks+tasks);review=false;notice="Документ сохранён"}
                     else runAction{val count=store.confirm(current.id,title,date,p,category,tasks);review=false;notice=if(current.reviewed)"Изменения сохранены" else if(count==0)"Документ сохранён. Рекомендации можно добавить в план позже." else "Документ сохранён. Добавлено задач: $count"}
                 })
-                current!=null->key(current.id){DocumentScreen(current,library,recognizing=current.ocrBusy(),onCancelRecognition={runAction{RecognitionWork.cancel(c,current)}},onResult={resultLink=true},onBack={documentId=null},onOpen={viewer=0},onPages={editingPages=true},onSourcePage={viewer=it-1},onRecognize={if(demo){review=true}else cloudConfirm=current},onReview={review=true},onTask={taskEditor=it},onSuggestion={s->taskEditor=library.taskForSuggestion(current.id,s) ?: Task(title=s.title,person=current.person,documentId=current.id,due=isoMillis(s.date.orEmpty()),dateOnly=true,evidence=s.evidence,suggestionId=s.key())},onGroup={grouping=true},onSibling={documentId=it.id;editingPages=it.draft;notice=null},onDelete={remove=current})}
+                current!=null->key(current.id){DocumentScreen(current,library,recognizing=current.ocrBusy(),onCancelRecognition={runAction{RecognitionWork.cancel(c,current)}},onResult={resultLink=true},onBack={documentId=null},onOpen={viewer=0},onPages={editingPages=true},onSourcePage={viewer=it-1},onRecognize={if(demo){review=true}else cloudConfirm=current.id},onReview={review=true},onTask={taskEditor=it},onSuggestion={s->taskEditor=library.taskForSuggestion(current.id,s) ?: Task(title=s.title,person=current.person,documentId=current.id,due=isoMillis(s.date.orEmpty()),dateOnly=true,evidence=s.evidence,suggestionId=s.key())},onGroup={grouping=true},onSibling={documentId=it.id;editingPages=it.draft;notice=null},onDelete={remove=current})}
                 tab=="home"->HomeScreen(library,onPhoto={beginDocument(true)},onFile={beginDocument(false)},onTask={taskEditor=Task(title="",person="Я",dateOnly=true)},onNext={taskEditor=it},onPlan={tab="calendar"},onOpen={documentId=it.id;tab="documents";editingPages=it.draft;review=false;notice=null})
                 tab=="documents"->DocumentsScreen(library.documents,groups=library.groups,recognizingId=recognizingId,onAdd={addMenu=true},onOpen={documentId=it.id;review=false;editingPages=it.draft;notice=null})
                 else->CalendarScreen(library.tasks,onAdd={day->taskEditor=Task(title="",person=person,due=day?.let{isoMillis(it.toString())},dateOnly=true)},onEdit={taskEditor=it},onToggle={t->if(!demo)runAction{store.saveTask(t.copy(done=!t.done))}})
@@ -185,13 +185,15 @@ class MainActivity:ComponentActivity(){
     }},confirmButton={TextButton({addMenu=false}){Text("Отмена")}})
     filesHint?.let{id->
         val cancel={filesHint=null;closeIfEmptyDraft(id)}
-        AlertDialog(onDismissRequest=cancel,title={Text("Страницы одного документа")},text={Text("Выберите фото или PDF одного заключения — они сохранятся одной карточкой. Для самостоятельных исследований создавайте отдельные документы.")},confirmButton={TextButton({filesHint=null;pickerTarget=id;picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}){Text("Выбрать страницы")}},dismissButton={TextButton(cancel){Text("Отмена")}})
+        AlertDialog(onDismissRequest=cancel,title={Text("Страницы одного документа")},text={Text("Выберите фото или PDF до 100 МБ на файл. Оригиналы сохранятся вместе. Страницы для распознавания можно выбрать отдельно.")},confirmButton={TextButton({filesHint=null;pickerTarget=id;picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}){Text("Выбрать страницы")}},dismissButton={TextButton(cancel){Text("Отмена")}})
     }
     if(viewer!=null && current!=null)PagesViewer(current,viewer!!){viewer=null}
-    cloudConfirm?.let{doc->AlertDialog(onDismissRequest={cloudConfirm=null},title={Text(if(doc.ocr!=null)"Продолжить распознавание?" else "Распознать документ?")},text={
-        val prefix=doc.ocr?.let{"${it.label}. Уже готовые страницы отправлять не будем. "} ?: ""
-        Text(prefix+"Страницы отправляются в облачный сервис по одной. При обрыве связи Aliva попробует продолжить автоматически. Оригинал останется на телефоне. Проверьте результат перед сохранением задач.")
-    },confirmButton={TextButton({cloudConfirm=null;runAction{RecognitionWork.enqueue(c,doc)}}){Text(if(doc.ocr==null)"Распознать" else "Продолжить")}},dismissButton={TextButton({cloudConfirm=null}){Text("Отмена")}})}
+    current?.takeIf{it.id==cloudConfirm && !it.ocrBusy()}?.let{doc->
+        RecognitionSelection(doc,onClose={cloudConfirm=null}){selection->
+            cloudConfirm=null
+            runAction{RecognitionWork.enqueue(c,doc,selection)}
+        }
+    }
     remove?.let{doc->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить документ?")},text={Text("Оригинал и распознанные данные будут удалены с телефона. Связанные задачи останутся без вложения.")},confirmButton={TextButton({remove=null;if(demo)documentId=null else runAction{RecognitionWork.cancel(c,doc);store.deleteDocument(doc);documentId=null;editingPages=false}}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
     if(resultLink && current!=null)ResultTaskSheet(current,library.tasks,onDismiss={resultLink=false},onSave={id,complete->
         if(demo){preview=preview.copy(documents=preview.documents.map{if(it.id==current.id)it.copy(resultForTaskId=id)else it},tasks=preview.tasks.map{if(it.id==id && complete)it.copy(done=true)else it});resultLink=false}
@@ -318,8 +320,8 @@ class MainActivity:ComponentActivity(){
             Text(when{
                 d.ocrState=="queued"->"В очереди"
                 progress==null->"Распознаём документ"
-                progress.next>progress.total->"Собираем документ"
-                else->"Распознаём страницу ${progress.next} из ${progress.total}"
+                progress.done.size==progress.total->"Собираем документ"
+                else->"Распознаём выбранные страницы"
             },style=MaterialTheme.typography.titleMedium)
         }
         if(d.ocrError.isNotBlank())Text(d.ocrError)
@@ -329,10 +331,7 @@ class MainActivity:ComponentActivity(){
             if(progress.done.isNotEmpty()){
                 var show by remember(d.id){mutableStateOf(false)}
                 TextButton({show=!show}){Text(if(show)"Скрыть текст" else "Текст готовых страниц")}
-                if(show)progress.done.forEachIndexed{i,page->
-                    Eyebrow("Страница ${i+1}")
-                    Text(page.pages.single().text,style=MaterialTheme.typography.bodyMedium)
-                }
+                if(show)RecognitionText(progress.upgraded().done.map{it.pages.single()},"")
             }
         }
         if(recognizing){
@@ -349,7 +348,21 @@ class MainActivity:ComponentActivity(){
         d.extraction==null->{Primary("Распознать документ",onClick=onRecognize);Caption("Aliva предложит название, дату и задачи из рекомендаций в документе.")}
         else->{
             Eyebrow(if(d.reviewed)"Реквизиты подтверждены" else "Проверьте распознанные данные")
-            if(d.extraction.summary.isNotBlank())Text(d.extraction.summary,style=MaterialTheme.typography.bodyMedium)
+            if(d.extraction.summary.isNotBlank()){
+                val summary=d.extraction.summary
+                var expanded by remember(summary){mutableStateOf(false)}
+                if(summary.length<=3000)Text(summary,style=MaterialTheme.typography.bodyMedium)
+                else{
+                    if(expanded)RecognitionText(emptyList(),summary)
+                    else Text(summary.take(450).trimEnd()+"…",style=MaterialTheme.typography.bodyMedium)
+                    TextButton({expanded=!expanded}){Text(if(expanded)"Свернуть сводку" else "Показать всю сводку")}
+                }
+            }
+            val count=documentPageCount(d)
+            if(count!=null && d.extraction.pages.size in 1 until count)
+                Caption("Распознано страниц: ${d.extraction.pages.size} из $count")
+            if(d.extraction.pages.none{it.status!="ok"})
+                TextButton(onRecognize){Text("Выбрать страницы для распознавания")}
             if(!d.reviewed)Primary("Проверить данные",onClick=onReview)
         }
     }
@@ -358,18 +371,19 @@ class MainActivity:ComponentActivity(){
             Text("Распознано не полностью",color=Terra)
             Caption("Проверьте страницы: "+e.pages.filter{it.status!="ok"}.joinToString{it.page.toString()})
             TextButton(onPages){Text("Проверить страницы")}
-            TextButton(onRecognize,enabled=!recognizing){Text("Повторить распознавание")}
+            TextButton(onRecognize,enabled=!recognizing){Text("Выбрать страницы для распознавания")}
         }
         Panel{
             Row(Modifier.fillMaxWidth().clickable{fullText=!fullText},verticalAlignment=Alignment.CenterVertically){
-                Text("Полный текст документа",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                Text("Распознанный текст",Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
                 Icon(if(fullText)Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,if(fullText)"Свернуть текст" else "Развернуть текст",tint=Terra)
             }
             if(fullText){
                 if(e.text.isBlank())Caption("Полный текст не получен при распознавании. Откройте оригинал документа.") else {
                     Caption("Распознанный текст. Неразборчивые места сверяйте с оригиналом.")
-                    androidx.compose.foundation.text.selection.SelectionContainer{Text(e.text,style=MaterialTheme.typography.bodyMedium)}
-                    TextButton({clipboard.setText(androidx.compose.ui.text.AnnotatedString(e.text));copied=true}){Icon(Icons.Outlined.ContentCopy,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text(if(copied)"Скопировано" else "Скопировать текст")}
+                    RecognitionText(e.pages,e.text)
+                    if(e.text.length<=200_000)TextButton({clipboard.setText(androidx.compose.ui.text.AnnotatedString(e.text));copied=true}){Icon(Icons.Outlined.ContentCopy,null,Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text(if(copied)"Скопировано" else "Скопировать текст")}
+                    else Caption("Выделите нужный фрагмент, чтобы скопировать его.")
                 }
             }
         }
@@ -456,7 +470,7 @@ class MainActivity:ComponentActivity(){
         }
         if(!validDate(date))Text("Проверьте дату: нужен формат ГГГГ-ММ-ДД",color=MaterialTheme.colorScheme.error)
         if(d.extraction!=null)TextButton({text=!text}){Text(if(text)"Скрыть распознанный текст" else "Посмотреть распознанный текст")}
-        if(text)Text(extracted.text,style=MaterialTheme.typography.bodyMedium)
+        if(text)RecognitionText(extracted.pages,extracted.text)
         Primary(if(d.reviewed || d.extraction==null)"Сохранить изменения" else "Дальше: рекомендации →",!saving && title.isNotBlank() && person.isNotBlank() && validDate(date)){if(d.reviewed || d.extraction==null)onConfirm(title.trim(),date.trim(),person.trim(),category.trim(),emptyList())else step=1}
         Caption("Оригинал уже сохранён на телефоне.")
     }else{
@@ -625,4 +639,19 @@ fun openOriginal(c:Context,d:Document,demo:Boolean,onError:(String)->Unit){
 fun demoLibrary():Library {
     val e=Extraction(title="Консультация терапевта",date="2026-12-04",category="Заключение",summary="В документе рекомендован повторный приём через две недели. Возьмите с собой результаты предыдущих обследований.",text="Демонстрационные данные. Рекомендовано: повторный приём через 2 недели, с результатами предыдущих обследований.",tasks=listOf(SuggestedTask("Записаться на повторный приём","2026-12-18","Повторный приём через 2 недели")))
     return Library(listOf(Document(id="demo-doc",name=e.title,filename="demo.pdf",mime="application/pdf",hash="demo",date=e.date!!,category=e.category,extraction=e),Document(id="demo-second",name="Общий анализ крови",filename="demo2.pdf",mime="application/pdf",hash="demo2",person="Я",date="2026-11-28",category="Анализы",reviewed=true)),listOf(Task(title="Подготовить вопросы к приёму",due=isoMillis("2026-12-07"),remind=true),Task(title="Записаться на повторный приём",due=isoMillis("2026-12-18"),documentId="demo-doc",evidence="Повторный приём через 2 недели",dateOnly=true)))
+}
+
+@Composable private fun RecognitionText(pages:List<PageText>,fallback:String){
+    // Avoid measuring an entire large report in a single Android text layout.
+    val content=remember(pages,fallback){
+        pages.ifEmpty{listOf(PageText(0,fallback))}.flatMap{p->
+            val heading=if(p.page==0)"" else "Страница ${p.page}\n"
+            (heading+p.text).chunked(4000)
+        }
+    }
+    LazyColumn(Modifier.fillMaxWidth().heightIn(max=420.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
+        items(content){block->
+            androidx.compose.foundation.text.selection.SelectionContainer{Text(block,style=MaterialTheme.typography.bodyMedium)}
+        }
+    }
 }

@@ -74,16 +74,25 @@ export function createServer({accessToken,recognizer,now=Date.now}){
   // A random UUID is a page capability, scoped to this authenticated service.
   // Never put it in a URL/log. Only a digest and the result survive inference, in RAM.
   const jobs=new Map();
-  let reading=0,busy=0,windowStart=now(),count=0;
+  let uploads=0,controls=0,busy=0,legacy=0,inFlightBytes=0,windowStart=now(),count=0;
   function expire(){
     for(const [id,job] of jobs)if(job.expires<=now())jobs.delete(id);
   }
-  function capacity(){
+  function quotaReached(){
     if(now()-windowStart>=3600000){windowStart=now();count=0;}
-    return busy<2 && count<60;
+    return count>=60;
+  }
+  function limit(images,asyncPage){
+    if(quotaReached())return 'hourly_limit';
+    // Bound retained base64 for unusually large photos and older, multi-image clients.
+    const bytes=images.reduce((sum,image)=>sum+image.length,0);
+    if(busy>=6 || (!asyncPage && legacy>=2) || inFlightBytes+bytes>MAX_BODY)return 'try_later';
+    return null;
   }
   async function infer(images,asyncPage){
-    ++busy;++count;
+    const bytes=images.reduce((sum,image)=>sum+image.length,0);
+    ++busy;++count;inFlightBytes+=bytes;
+    if(!asyncPage)++legacy;
     try{
       const data=await recognizer(images,{asyncPage});
       return {code:200,body:validateResult(data,images.length)};
@@ -93,7 +102,7 @@ export function createServer({accessToken,recognizer,now=Date.now}){
       if(e.name==='TimeoutError')return {code:504,body:{error:'provider_timeout'}};
       if(e instanceof TypeError && e.cause)return {code:503,body:{error:'provider_unavailable'}};
       return {code:502,body:{error:'invalid_result'}};
-    }finally{--busy;}
+    }finally{--busy;inFlightBytes-=bytes;if(!asyncPage)--legacy;}
   }
   const server=http.createServer(async(req,res)=>{
     const send=(code,data)=>{
@@ -108,17 +117,21 @@ export function createServer({accessToken,recognizer,now=Date.now}){
     if(statusRequest)return send(200,{status:'ok'});
     if(!req.headers['content-type']?.startsWith('application/json'))return send(415,{error:'json_required'});
     if(Number(req.headers['content-length'] || 0)>MAX_BODY)return send(413,{error:'too_large'});
-    if(reading>=2)return send(429,{error:'try_later'});
-    ++reading;
+    // Polls and acknowledgements have their own bounded lane during uploads.
+    const small=Number(req.headers['content-length']??Infinity)<=2048;
+    if(small?controls>=16:uploads>=2)return send(429,{error:'try_later'});
+    if(small)++controls;else ++uploads;
     try{
       const chunks=[];let total=0;
       for await(const chunk of req){total+=chunk.length;if(total>MAX_BODY){send(413,{error:'too_large'});req.destroy();return;}chunks.push(chunk);}
       const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const id=input?.pageId;
       if(id===undefined){
-        if(!capacity())return send(429,{error:'try_later'});
+        const images=validateInput(input);
+        const error=limit(images,false);
+        if(error)return send(429,{error});
         // Keep the synchronous contract for installed versions.
-        const reply=await infer(validateInput(input),false);
+        const reply=await infer(images,false);
         return send(reply.code,reply.body);
       }
       if(typeof id!=='string'||!pageKey.test(id))return send(400,{error:'invalid_id'});
@@ -129,6 +142,8 @@ export function createServer({accessToken,recognizer,now=Date.now}){
         return send(200,{status:'ok'});
       }
       if(input.action==='status'){
+        // A phone probes before sending any image. During a quota pause only send control traffic.
+        if(!existing && quotaReached())return send(429,{error:'hourly_limit'});
         if(!existing)return send(404,{error:'unknown_page'});
       }else{
         const images=validateInput(input);
@@ -136,7 +151,8 @@ export function createServer({accessToken,recognizer,now=Date.now}){
         const hash=createHash('sha256').update(images[0]).digest('hex');
         if(existing && existing.hash!==hash)return send(409,{error:'different_page'});
         if(!existing){
-          if(!capacity()||jobs.size>=120)return send(429,{error:'try_later'});
+          const error=limit(images,true);
+          if(error||jobs.size>=120)return send(429,{error:error??'try_later'});
           const job={hash,expires:Infinity};
           jobs.set(id,job);
           const started=now();
@@ -148,7 +164,7 @@ export function createServer({accessToken,recognizer,now=Date.now}){
         }
       }
       return existing?.reply ? send(existing.reply.code,existing.reply.body) : send(202,{status:'running'});
-    }catch{if(!res.headersSent)send(400,{error:'invalid_document'});}finally{--reading;}
+    }catch{if(!res.headersSent)send(400,{error:'invalid_document'});}finally{if(small)--controls;else --uploads;}
   });
   const timer=setInterval(expire,30000).unref();
   server.once('close',()=>{clearInterval(timer);jobs.clear();});

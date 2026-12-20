@@ -3,6 +3,8 @@ package dev.aliva.app
 import android.content.Context
 import androidx.work.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
@@ -11,28 +13,32 @@ import java.util.concurrent.TimeUnit
 
 fun Document.ocrBusy()=ocrState=="queued" || ocrState=="running"
 
+const val OCR_PARALLELISM=6
+private val inferenceSlots=Semaphore(OCR_PARALLELISM)
+
 object RecognitionWork {
     private val scheduling=Mutex()
-    suspend fun enqueue(c:Context,d:Document)=withContext(Dispatchers.IO){
+    suspend fun enqueue(c:Context,d:Document,selection:Set<Int>?=null)=withContext(Dispatchers.IO){
         scheduling.withLock {
-            check(Recognition(c).configured){"Сначала подключите распознавание в настройках. Документ сохранён."}
+            if(selection?.isEmpty()!=true)check(Recognition(c).configured){"Сначала подключите распознавание в настройках. Документ сохранён."}
             val store=c.app().store
             val current=store.state.value.documents.first{it.id==d.id}
             if(current.ocrBusy())return@withLock
             // The final WorkRequest stays BLOCKED until all predecessors have completed.
             // Its UUID identifies the entire run, including across process restarts.
             val job=UUID.randomUUID()
-            store.beginOcr(d.id,job.toString(),d.revision)
+            store.beginOcr(d.id,job.toString(),d.revision,selection)
             try{
                 val progress=store.state.value.documents.first{it.id==d.id}.ocr!!
-                val first=progress.done.size.coerceAtMost(progress.total-1)
-                val requests=(first until progress.total).map{index->
+                // Small WorkData even for long PDFs. A checkpointed last batch can need only assembly.
+                val batches=progress.pending.chunked(OCR_PARALLELISM).ifEmpty{listOf(emptyList())}
+                val requests=batches.mapIndexed{index,numbers->
                     OneTimeWorkRequestBuilder<RecognitionWorker>()
-                        .apply{if(index==progress.total-1)setId(job)}
+                        .apply{if(index==batches.lastIndex)setId(job)}
                         .setInputData(workDataOf("document" to d.id,"revision" to d.revision,
-                            "job" to job.toString(),"index" to index))
+                            "job" to job.toString(),"numbers" to numbers.toIntArray()))
                         .setBackoffCriteria(BackoffPolicy.LINEAR,15,TimeUnit.SECONDS)
-                        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                        .apply{if(numbers.isNotEmpty())setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())}
                         .build()
                 }
                 var chain=WorkManager.getInstance(c).beginUniqueWork("ocr-${d.id}",ExistingWorkPolicy.REPLACE,requests.first())
@@ -69,19 +75,41 @@ object RecognitionWork {
     }
 }
 
-internal suspend fun processPage(store:Store,d:Document,job:String,index:Int,
-    recognize:suspend (DocumentPage,String)->Extraction,ack:suspend(String)->Unit){
+internal suspend fun processBatch(store:Store,d:Document,job:String,numbers:List<Int>,
+    recognize:suspend (DocumentPage,String)->Extraction,ack:suspend(String)->Unit):Map<Int,PageFailure> {
     val progress=checkNotNull(d.ocr)
-    check(progress.revision==d.revision && progress.done.size>=index)
-    if(progress.done.size==index){
-        val page=store.pages(d)[index]
-        val result=recognize(page,progress.requestId)
-        store.checkpoint(d.id,job,progress,result)
-        ack(progress.requestId)
+    require(progress.revision==d.revision && numbers.size<=OCR_PARALLELISM && numbers.all{it in progress.selected})
+    val pages=withContext(Dispatchers.IO){store.pages(d)}
+    val failures=supervisorScope{
+        numbers.distinct().mapNotNull{n->
+            val key=progress.requestIds[n] ?: return@mapNotNull null // already committed before restart
+            async{
+                try{
+                    inferenceSlots.withPermit{
+                        ensureActive()
+                        val active=store.state.value.documents.firstOrNull{it.id==d.id && it.ocrJobId==job}
+                        if(active?.ocr?.requestIds?.get(n)==key){
+                            val result=recognize(pages[n-1],key)
+                            store.checkpoint(d.id,job,n,key,result)
+                            ack(key)
+                        }
+                    }
+                    null
+                }catch(e:CancellationException){throw e}
+                catch(e:Exception){
+                    n to (e as? PageFailure ?: PageFailure("Не удалось обработать страницу. Проверьте оригинал и свободное место."))
+                }
+            }
+        }.awaitAll().filterNotNull().toMap()
     }
-    // A worker can be restarted between its checkpoint and Result.success().
-    val current=store.state.value.documents.firstOrNull{it.id==d.id && it.ocrJobId==job}?.ocr ?: return
-    if(current.done.size==current.total)store.saveExtraction(d.id,current.combine(),d.revision,job)
+    val current=store.state.value.documents.firstOrNull{it.id==d.id && it.ocrJobId==job} ?: return emptyMap()
+    val latest=checkNotNull(current.ocr)
+    if(latest.done.size==latest.total){
+        val previous=current.extraction?.takeUnless{current.stale()}
+        store.saveExtraction(d.id,latest.combine(previous),d.revision,job)
+        return emptyMap()
+    }
+    return failures
 }
 
 class RecognitionWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p){
@@ -92,32 +120,32 @@ class RecognitionWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p){
         val documentId=inputData.getString("document") ?: return Result.failure()
         val job=inputData.getString("job") ?: id.toString()
         val d=store.state.value.documents.firstOrNull{it.id==documentId && it.ocrJobId==job} ?: return Result.success()
-        val index=inputData.getInt("index",-1)
-        if(index<0 || d.revision!=inputData.getInt("revision",-1) || d.ocr==null){
-            store.setOcrState(d.id,job,"failed","Задание изменилось. Подтвердите распознавание ещё раз.")
+        val numbers=inputData.getIntArray("numbers")?.toList()
+        if(numbers==null || d.revision!=inputData.getInt("revision",-1) || d.ocr==null){
+            store.setOcrState(d.id,job,"failed","Задание изменилось. Продолжите с сохранённого места.")
             return Result.failure()
         }
         val client=Recognition(applicationContext)
         try{
             store.setOcrState(d.id,job,"running")
-            processPage(store,d,job,index,{page,key->
+            val errors=processBatch(store,d,job,numbers,{page,key->
                 withTimeoutOrNull(320_000L){
                     try{client.recognizePage(d,page,key)}
                     catch(e:IOException){throw PageFailure("Не удалось связаться с сервером.",transient=true)}
                 } ?: throw PageFailure("Сервер не ответил вовремя.",transient=true)
             },client::acknowledge)
-            return Result.success()
-        }catch(e:CancellationException){
-            // WorkManager will reschedule a system stop. Explicit user cancellation
-            // already invalidated the job under Store's lock.
-            throw e
-        }catch(e:Exception){
-            val failure=e as? PageFailure
-            val reason=failure?.reason ?: "Не удалось обработать страницу. Проверьте оригинал и свободное место."
-            val retry=failure?.transient==true && runAttemptCount<3
-            val note=if(retry)"$reason Повторим автоматически." else reason
-            store.setOcrState(d.id,job,if(retry)"queued" else "failed","Страница ${index+1}. $note",renew=failure?.renew==true)
+            if(errors.isEmpty())return Result.success()
+            val retry=errors.values.all{it.transient && (it.quota || runAttemptCount<3)}
+            val reason=errors.values.firstOrNull{!it.transient} ?: errors.values.first()
+            val note=if(retry)"${reason.reason} Повторим автоматически." else reason.reason
+            val label=if(errors.size==1)"Страница" else "Страницы"
+            store.setOcrState(d.id,job,if(retry)"queued" else "failed","$label ${errors.keys.joinToString()}. $note",
+                renew=errors.filterValues{it.renew}.keys)
             return if(retry)Result.retry() else Result.failure()
+        }catch(e:CancellationException){throw e}
+        catch(e:Exception){
+            store.setOcrState(d.id,job,"failed","Не удалось собрать документ. Продолжите с сохранённого места.")
+            return Result.failure()
         }
     }
 }

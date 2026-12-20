@@ -69,7 +69,10 @@ test('page reattachment is authenticated, idempotent and available at capacity; 
   const submit={pageId,action:null,images:[image]},poll={pageId,action:'status'};
   assert.equal((await post({...submit,images:[image,image]}))[0],400);
   assert.equal((await post(submit))[0],202);
-  assert.equal((await post({...submit,pageId:second}))[0],202);
+  const extra=[second,...Array.from({length:4},()=>crypto.randomUUID())];
+  const accepted=await Promise.all(extra.map(pageId=>post({...submit,pageId})));
+  assert.deepEqual(accepted.map(([code])=>code),[202,202,202,202,202]);
+  assert.equal(calls,6);
   assert.equal((await post({...submit,pageId:crypto.randomUUID()}))[0],429);
   assert.equal((await post(poll))[0],202);
   assert.equal((await post(submit))[0],202);
@@ -80,7 +83,7 @@ test('page reattachment is authenticated, idempotent and available at capacity; 
   assert.deepEqual(await post(submit),[200,result]);
   assert.equal((await post({pageId,action:'ack'}))[0],200);
   assert.equal((await post(submit))[0],410);
-  assert.equal(calls,2);
+  assert.equal(calls,6);
   now=901000;
   assert.equal((await post({...poll,pageId:second}))[0],404);
 });
@@ -99,4 +102,23 @@ test('timeout, unavailable provider and bad structure are distinct and never exp
     assert.equal(status,mode);
     assert.deepEqual(data,{error:({504:'provider_timeout',503:'provider_unavailable',502:'invalid_result'})[mode]});
   }
+});
+
+test('hourly budget pauses submissions, keeps completed pages accessible and resets',async t=>{
+  let now=0,calls=0;
+  const post=await pageAPI(t,async()=>{calls++;return result},()=>now);
+  const submit=()=>({pageId:crypto.randomUUID(),images:[image]});
+  const first=submit();
+  assert.equal((await post(first))[0],202);
+  for(let n=1;n<60;n++)assert.equal((await post(submit()))[0],202);
+  const next=submit();
+  const preflight={pageId:next.pageId,action:'status'};
+  assert.deepEqual(await post(preflight),[429,{error:'hourly_limit'}]);
+  assert.deepEqual(await post(next),[429,{error:'hourly_limit'}]);
+  assert.deepEqual(await post({pageId:first.pageId,action:'status'}),[200,result]);
+  assert.equal(calls,60);
+  now=3600001;
+  assert.equal((await post(preflight))[0],404);
+  assert.equal((await post(next))[0],202);
+  assert.equal(calls,61);
 });

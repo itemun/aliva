@@ -55,7 +55,7 @@ object Backups {
                     require(name in setOf("library.json","manifest.json") || name.startsWith("documents/") && safeName(name.removePrefix("documents/"))){"Недопустимый путь в копии"}
                     val target=File(dir,name);target.parentFile!!.mkdirs();var size=0L
                     target.outputStream().use{out->val buffer=ByteArray(8192);while(true){val n=zip.read(buffer);if(n<0)break;size+=n;total+=n
-                        require(size<=if(name.startsWith("documents/"))20L*1024*1024 else 10L*1024*1024){"Файл в копии слишком большой"}
+                        require(size<=if(name.startsWith("documents/"))MAX_ORIGINAL_BYTES else 10L*1024*1024){"Файл в копии слишком большой"}
                         require(total<=1024L*1024*1024){"Копия больше 1 ГБ. Разделите архив перед переносом."};out.write(buffer,0,n)
                     }};zip.closeEntry()
                 }
@@ -70,7 +70,7 @@ object Backups {
             require(seen==sources.map{"documents/$it"}.toSet()+setOf("manifest.json","library.json")){"В копии есть неизвестные файлы"}
             sources.forEach{name->require(safeName(name) && digest(File(dir,"documents/$name"))==manifest.hashes[name]){"Оригинал в копии повреждён"}}
             lib.documents.forEach{d->
-                require(d.person.isNotBlank() && (d.draft || d.filename.isNotBlank()) && d.pages.size<=10 && d.pages.all{it.pdfIndex>=0}){"Некорректный документ в копии"}
+                require(d.person.isNotBlank() && (d.draft || d.filename.isNotBlank()) && d.pages.all{it.pdfIndex>=0}){"Некорректный документ в копии"}
                 require(d.groupId==null || lib.groups.any{it.id==d.groupId && it.person==d.person}){"Нарушена связь обследования"}
                 require(d.resultForTaskId==null || lib.tasks.any{it.id==d.resultForTaskId && it.person==d.person}){"Нарушена связь результата"}
             }

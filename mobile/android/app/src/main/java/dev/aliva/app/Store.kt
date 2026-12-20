@@ -17,7 +17,7 @@ import java.security.MessageDigest
 import java.util.UUID
 
 @Serializable data class SuggestedTask(val title:String, val date:String?=null, val evidence:String="",val sourcePage:Int?=null,val identity:String?=null)
-@Serializable data class PageText(val page:Int,val text:String,val status:String="ok")
+@Serializable data class PageText(val page:Int,val text:String,val status:String="ok",val detail:PageDetail?=null)
 @Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
 @Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
 @Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null)
@@ -32,6 +32,8 @@ fun Library.taskForSuggestion(documentId:String,s:SuggestedTask):Task?=tasks.fir
 private fun Library.cleanGroups()=copy(groups=groups.filter{g->documents.any{it.groupId==g.id}})
 
 val json = Json { ignoreUnknownKeys=true; encodeDefaults=true }
+
+const val MAX_ORIGINAL_BYTES=100L*1024*1024
 
 class Store(val context:Context) {
     private val lock=Mutex()
@@ -55,6 +57,28 @@ class Store(val context:Context) {
     } }
     suspend fun <T> snapshot(block:(Library)->T):T=withContext(Dispatchers.IO){lock.withLock{check(ready.value);block(state.value)}}
     fun original(d:Document)=File(context.filesDir,"documents/${d.filename}")
+    // Content providers may omit or misreport size. Bound the stream itself.
+    private suspend fun copyOriginal(uri:Uri,target:File):String{
+        val digest=MessageDigest.getInstance("SHA-256")
+        val contextJob=currentCoroutineContext()
+        requireNotNull(context.contentResolver.openInputStream(uri)){"Не удалось открыть файл"}.use{input->
+            target.outputStream().use{output->
+                val buffer=ByteArray(64*1024)
+                var total=0L
+                while(true){
+                    contextJob.ensureActive()
+                    val n=input.read(buffer)
+                    if(n<0)break
+                    total+=n
+                    require(total<=MAX_ORIGINAL_BYTES){"Размер одного файла — до 100 МБ"}
+                    digest.update(buffer,0,n)
+                    output.write(buffer,0,n)
+                }
+                require(total>0){"Файл пуст"}
+            }
+        }
+        return digest.digest().joinToString(""){"%02x".format(it)}
+    }
     suspend fun import(uri:Uri,person:String):Document=withContext(Dispatchers.IO) {
         val resolver=context.contentResolver
         val mime=resolver.getType(uri) ?: "application/octet-stream"
@@ -65,12 +89,7 @@ class Store(val context:Context) {
         val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
         val target=File(directory,"${UUID.randomUUID()}.$extension")
         try {
-            resolver.openInputStream(uri)!!.use { input -> target.outputStream().use{output->
-                val buffer=ByteArray(8192);var total=0L
-                while(true){val n=input.read(buffer);if(n<0)break;total+=n;require(total<=20*1024*1024){"Максимальный размер — 20 МБ"};output.write(buffer,0,n)}
-                require(total>0){"Файл пуст"}
-            } }
-            val digest=MessageDigest.getInstance("SHA-256").digest(target.readBytes()).joinToString(""){"%02x".format(it)}
+            val digest=copyOriginal(uri,target)
             // Duplicate check and metadata commit share a lock via change.
             var document=Document(name=name,filename=target.name,mime=mime,hash=digest,person=person.trim().ifBlank{"Я"})
             change { library ->
@@ -151,12 +170,7 @@ class Store(val context:Context) {
         val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
         val file=File(context.filesDir,"documents/${UUID.randomUUID()}.$extension");file.parentFile!!.mkdirs()
         try{
-            resolver.openInputStream(uri)!!.use{input->file.outputStream().use{output->
-                val buffer=ByteArray(8192);var total=0L
-                while(true){val n=input.read(buffer);if(n<0)break;total+=n;require(total<=20*1024*1024){"Файл больше 20 МБ"};output.write(buffer,0,n)}
-                require(total>0){"Файл пуст"}
-            }}
-            val hash=MessageDigest.getInstance("SHA-256").digest(file.readBytes()).joinToString(""){"%02x".format(it)}
+            val hash=copyOriginal(uri,file)
             val count=if(mime=="application/pdf")android.os.ParcelFileDescriptor.open(file,android.os.ParcelFileDescriptor.MODE_READ_ONLY).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else{
                 val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true};android.graphics.BitmapFactory.decodeFile(file.path,bounds)
                 require(bounds.outWidth>0 && bounds.outHeight>0){"Не удалось прочитать фото"};1
@@ -166,7 +180,7 @@ class Store(val context:Context) {
                 val d=library.documents.firstOrNull{it.id==id} ?: error("Черновик не найден")
                 val current=pages(d).toMutableList()
                 val replacement=replaceId?.let{rid->current.indexOfFirst{it.id==rid}.also{require(it>=0){"Страница уже удалена"}}}
-                require(current.size+count-(if(replacement!=null)1 else 0)<=10){"В одном документе пока можно сохранить до 10 страниц"}
+                require(count>0){"В файле нет страниц"}
                 require(replacement==null || count==1){"Для пересъёмки выберите одну страницу"}
                 if(replacement==null && current.any{it.hash==hash})error("Этот файл уже добавлен в документ")
                 val added=(0 until count).map{DocumentPage(filename=file.name,mime=mime,hash=hash,pdfIndex=it)}
@@ -221,29 +235,31 @@ class Store(val context:Context) {
         }
         state.value.tasks.firstOrNull{it.id==taskId}?.let{Reminders.schedule(context,it)}
     }
-    suspend fun setOcrState(id:String,jobId:String,state:String,message:String="",renew:Boolean=false){
+    suspend fun setOcrState(id:String,jobId:String,state:String,message:String="",renew:Set<Int> = emptySet()){
         change{library->library.copy(documents=library.documents.map{d->
             if(d.id!=id || d.ocrJobId!=jobId)d else d.copy(
                 ocrState=state,ocrError=message,ocrJobId=if(state=="failed")null else jobId,
-                ocr=if(renew)d.ocr?.copy(requestId=UUID.randomUUID().toString()) else d.ocr
+                ocr=d.ocr?.renew(renew)
             )
         })}
     }
-    suspend fun beginOcr(id:String,jobId:String,revision:Int?=null){
+    suspend fun beginOcr(id:String,jobId:String,revision:Int?=null,selection:Set<Int>?=null){
         change{library->
             val d=library.documents.first{it.id==id}
             require(revision==null || d.revision==revision){"Страницы изменились. Подтвердите отправку ещё раз."}
             val total=pageCount(d)
-            require(total in 1..10){"Для распознавания нужен документ от 1 до 10 страниц"}
-            val progress=d.ocr?.takeIf{it.revision==d.revision && it.total==total} ?: OcrProgress(d.revision,total)
+            val prev=d.ocr?.takeIf{it.revision==d.revision}?.upgraded()
+            val progress=OcrProgress.start(d.revision,total,selection,prev)
             library.copy(documents=library.documents.map{if(it.id!=id)it else d.copy(ocr=progress,ocrState="queued",ocrJobId=jobId,ocrError="")})
         }
     }
-    suspend fun checkpoint(id:String,job:String,prev:OcrProgress,page:Extraction){
+    suspend fun checkpoint(id:String,job:String,number:Int,key:String,page:Extraction){
         change{library->
             val d=library.documents.first{it.id==id}
-            check(d.ocrJobId==job && d.revision==prev.revision && d.ocr?.requestId==prev.requestId)
-            val updated=prev.append(page)
+            val current=checkNotNull(d.ocr)
+            check(d.ocrJobId==job && d.revision==current.revision && current.requestIds[number]==key)
+            // Siblings finish in any order. Merge under the write lock against the latest snapshot.
+            val updated=current.append(number,page)
             library.copy(documents=library.documents.map{if(it.id!=id)it else d.copy(ocr=updated,ocrError="")})
         }
     }

@@ -8,6 +8,8 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.Base64
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import okhttp3.*
@@ -43,7 +45,14 @@ class Recognition(private val c:Context){
             check(response.body?.string()?.contains("\"status\":\"ok\"")==true){"Неожиданный ответ сервера"}
         }
     }
-    private fun encode(bitmap:Bitmap):String=ByteArrayOutputStream().use{out->bitmap.compress(Bitmap.CompressFormat.JPEG,90,out);"data:image/jpeg;base64,"+Base64.encodeToString(out.toByteArray(),Base64.NO_WRAP)}
+    private fun encode(bitmap:Bitmap):String=ByteArrayOutputStream().use{out->
+        for(quality in listOf(90,80,68,50)){
+            out.reset()
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG,quality,out))
+            if(out.size()<=3_932_100)return@use "data:image/jpeg;base64,"+Base64.encodeToString(out.toByteArray(),Base64.NO_WRAP)
+        }
+        error("JPEG exceeds page payload")
+    }
     fun pageImage(d:Document,p:DocumentPage):String{
         val file=c.app().store.original(d.pageDocument(p))
         if(p.mime=="application/pdf")return ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
@@ -86,15 +95,14 @@ class Recognition(private val c:Context){
         var sent=false
         while(true){
             ensureActive()
-            val payload=if(upload){
+            val (code,body)=if(upload)uploads.withPermit{
                 val image=try{pageImage(d,page)}catch(e:Exception){
                     throw PageFailure("Не удалось открыть страницу. Проверьте оригинал или переснимите её.")
                 }
                 if(image.length>5*1024*1024)throw PageFailure("Фото слишком большое. Переснимите страницу.")
                 sent=true
-                RecognitionRequest(pageId=id,images=listOf(image))
-            }else poll
-            val (code,body)=send(payload)
+                send(RecognitionRequest(pageId=id,images=listOf(image)))
+            }else send(poll)
             when(code){
                 200->{
                     val result=try{json.decodeFromString<Extraction>(body)}catch(e:Exception){
@@ -115,7 +123,9 @@ class Recognition(private val c:Context){
                 401,403->throw PageFailure("Проверьте код доступа к распознаванию в профиле.")
                 409,410->throw PageFailure("Запрос устарел. Продолжите распознавание.",renew=true)
                 413->throw PageFailure("Фото слишком большое. Переснимите страницу.")
-                429->throw PageFailure("Сервис занят.",transient=true)
+                429->if(body.contains("\"hourly_limit\""))
+                    throw PageFailure("Достигнут часовой лимит сервиса.",transient=true,quota=true)
+                else throw PageFailure("Сервис занят.",transient=true)
                 502->if(body.contains("\"invalid_result\""))throw PageFailure("Не удалось разобрать ответ модели.",renew=true)
                     else throw PageFailure("Сервис временно недоступен.",transient=true)
                 503,504->throw PageFailure(if(code==504)"Модель не успела ответить." else "Модель временно недоступна.",
@@ -135,6 +145,8 @@ class Recognition(private val c:Context){
     companion object {
         const val DEFAULT_URL="https://api-ru.aliva.dev:9443"
         const val OLD_URL="https://api.aliva.dev:8443"
+        // Never hold six bitmaps/base64 payloads in memory during inference.
+        private val uploads=Semaphore(2)
         private val client=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .connectTimeout(15,TimeUnit.SECONDS).writeTimeout(40,TimeUnit.SECONDS)
             .readTimeout(100,TimeUnit.SECONDS).callTimeout(120,TimeUnit.SECONDS)

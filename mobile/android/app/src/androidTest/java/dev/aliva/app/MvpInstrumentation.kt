@@ -12,8 +12,9 @@ import java.io.File
 /** Local regression suite by default. Explicit cloud=true uses a synthetic fixture only. */
 class MvpInstrumentation:Instrumentation(){
     private var dense=false
+    private var sparse=false
     private var cloud=false
-    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
+    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);sparse=arguments?.getString("sparse")=="true";dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
     override fun onStart(){
         val result=Bundle()
         if(cloud && dense){
@@ -22,7 +23,7 @@ class MvpInstrumentation:Instrumentation(){
             return
         }
         if(cloud){
-            try{runBlocking{liveCheck()};result.putString("stream","PASS: Android HTTPS, token check, two-page DeepInfra OCR, page text and source page, persistence, no automatic tasks\n");finish(Activity.RESULT_OK,result)}
+            try{runBlocking{liveCheck()};result.putString("stream",if(sparse)"PASS: selected 7/13, two batches, original page numbers and persisted recommendation on 13\n" else "PASS: Android HTTPS, token check, two-page DeepInfra OCR, page text and source page, persistence, no automatic tasks\n");finish(Activity.RESULT_OK,result)}
             catch(t:Throwable){result.putString("stream","FAIL cloud: ${t.javaClass.simpleName}\n");finish(Activity.RESULT_CANCELED,result)}
             return
         }
@@ -235,6 +236,7 @@ class MvpInstrumentation:Instrumentation(){
             prepared.close();backupFile.delete();broken.delete();malicious.delete()
             store.deleteDocument(store.state.value.documents.first{it.id==resultDoc.id})
             resumeCheck()
+            largeCheck()
             // The durable worker schedules a retry on network errors. Stop it explicitly.
             val rc=Recognition(c);val previousAddress=rc.url;val previousCode=rc.token
             try{
@@ -256,7 +258,7 @@ class MvpInstrumentation:Instrumentation(){
             if(!account.exists)account.create("test-user","test-password-123")
             check(account.verify("test-user","test-password-123"));check(!account.verify("test-user","wrong-password"))
             check(!validDate("2026-02-30"));check(validDate("2026-12-04"));check(isoMillis("not a date")==null)
-            result.putString("stream","PASS: 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
+            result.putString("stream","PASS: 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
     private suspend fun resumeCheck(){
@@ -277,42 +279,154 @@ class MvpInstrumentation:Instrumentation(){
             fun doc()=db.state.value.documents.first{it.id==draft.id}
             val pages=doc().pages
             val calls=mutableListOf<Int>()
-            var job="first"
             var pending=""
-            suspend fun step(index:Int){
-                processPage(db,doc(),job,index,{page,key->
-                    val n=pages.indexOf(page)+1
-                    calls+=n
-                    if(n==4 && job=="first"){pending=key;throw java.io.IOException()}
-                    if(n==4)check(key==pending){"changed key after interruption"}
-                    val text="Sample $n follow-up"
-                    Extraction(title="T$n",date=if(n==6)"2026-01-02" else "2026-01-01",
-                        pages=listOf(PageText(1,text,if(n==3)"partial" else "ok")),
-                        tasks=if(n>=5)listOf(SuggestedTask("Visit",evidence="follow-up",sourcePage=1)) else emptyList())
-                },{if(index==1 && job=="first")throw CancellationException("after checkpoint")})
-            }
-            db.beginOcr(draft.id,job)
-            step(0)
-            check(runCatching{step(1)}.exceptionOrNull() is CancellationException)
-            step(1);step(2)
-            check(runCatching{step(3)}.exceptionOrNull() is java.io.IOException)
-            db.setOcrState(draft.id,job,"failed","test")
+            val arrived=CompletableDeferred<Unit>()
+            val count=java.util.concurrent.atomic.AtomicInteger()
+            suspend fun step(job:String,numbers:List<Int>)=processBatch(db,doc(),job,numbers,{page,key->
+                val n=pages.indexOf(page)+1
+                synchronized(calls){calls+=n}
+                if(job=="first"){
+                    if(count.incrementAndGet()==6)arrived.complete(Unit)
+                    withTimeout(5000){arrived.await()}
+                    delay(40L*(7-n))
+                    if(n==4){pending=key;throw PageFailure("offline",transient=true)}
+                }else if(n==4)check(key==pending){"changed key after interruption"}
+                val text="Sample $n follow-up"
+                Extraction(title="T$n",date=if(n==6)"2026-01-02" else "2026-01-01",
+                    pages=listOf(PageText(1,text,if(n==3)"partial" else "ok")),
+                    tasks=if(n>=5)listOf(SuggestedTask("Visit",evidence="follow-up",sourcePage=1)) else emptyList())
+            },{})
+            db.beginOcr(draft.id,"first")
+            val all=(1..6).toList()
+            check(doc().ocr!!.requestIds.values.toSet().size==6)
+            check(step("first",all).keys==setOf(4))
+            db.setOcrState(draft.id,"first","failed","test")
             db=Store(c);db.load()
-            check(doc().ocr!!.done.size==3 && doc().extraction==null)
-            job="second"
-            db.beginOcr(draft.id,job)
-            for(i in 3..5)step(i)
+            val resume=doc().ocr!!
+            check(resume.done.map{it.pages.single().page}==listOf(1,2,3,5,6) && doc().extraction==null)
+            check(defaultSelection(6,resume,null)==setOf(4))
+            db.beginOcr(draft.id,"second")
+            check(step("second",all).isEmpty())
             val e=doc().extraction!!
-            check(calls==listOf(1,2,3,4,4,5,6) && doc().ocr==null)
-            check(e.title=="T1" && e.date==null && e.pages.map{it.page}==(1..6).toList())
+            check(calls.sorted()==listOf(1,2,3,4,4,5,6) && doc().ocr==null)
+            check(e.title=="T1" && e.date==null && e.pages.map{it.page}==all)
             check(e.tasks.single().sourcePage==5 && e.pages[2].status=="partial" && e.text.contains("Страница 6"))
+            val legacy=json.decodeFromString<OcrProgress>("""{"revision":4,"total":3,"requestId":"previous","done":[{"pages":[{"page":1,"text":"a"}]},{"pages":[{"page":1,"text":"b"}]}]}""").upgraded()
+            check(legacy.pending==listOf(3) && legacy.requestIds[3]=="previous" && legacy.done.last().pages.single().page==2)
+            val refreshed=OcrProgress.start(doc().revision,6,setOf(5),null)
+                .append(5,Extraction(pages=listOf(PageText(1,"Replaced")))).combine(e)
+            check(refreshed.tasks.single().sourcePage==6){"unselected evidence was lost"}
+            db.beginOcr(draft.id,"ack",selection=setOf(1))
+            val savedBeforeAck=runCatching{
+                processBatch(db,doc(),"ack",listOf(1),{_,_->Extraction(pages=listOf(PageText(1,"Durable")))},
+                    {throw CancellationException("after checkpoint")})
+            }
+            check(savedBeforeAck.exceptionOrNull() is CancellationException && doc().ocr!!.pending.isEmpty())
+            db=Store(c);db.load()
+            processBatch(db,doc(),"ack",listOf(1),{_,_->error("checkpointed page uploaded twice")},{})
+            val committed=doc().extraction!!
+            check(committed.pages.first().text=="Durable" && committed.pages.size==6)
             db.beginOcr(draft.id,"old")
-            val outdated=doc().ocr!!
+            val outdated=doc().ocr!!.requestIds.getValue(1)
             db.movePage(draft.id,pages.first().id,1)
             check(doc().ocr==null && !doc().ocrBusy())
-            check(runCatching{db.checkpoint(draft.id,"old",outdated,Extraction(pages=listOf(PageText(1,"Late"))))}.isFailure)
-            check(doc().extraction==e && doc().stale())
+            check(runCatching{db.checkpoint(draft.id,"old",1,outdated,Extraction(pages=listOf(PageText(1,"Late"))))}.isFailure)
+            check(doc().extraction==committed && doc().stale())
         }finally{owner.load();owner.deleteDocument(draft);src.delete()}
+    }
+
+    /** Put padding in an unreferenced stream, leaving a valid PDF and cross-reference at the end. */
+    private fun boundaryPdf(file:File){
+        java.io.RandomAccessFile(file,"rw").use{pdf->
+            pdf.setLength(0)
+            val offsets=mutableListOf<Long>()
+            fun obj(value:String){
+                offsets+=pdf.filePointer
+                pdf.writeBytes("${offsets.size} 0 obj\n$value\nendobj\n")
+            }
+            pdf.writeBytes("%PDF-1.4\n")
+            obj("<< /Type /Catalog /Pages 2 0 R >>")
+            obj("<< /Type /Pages /Count 13 /Kids [${(3..15).joinToString(" "){"$it 0 R"}}] >>")
+            repeat(13){i->obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 16 0 R >> >> /Contents ${17+i} 0 R >>")}
+            obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+            repeat(13){i->
+                val line="BT /F1 18 Tf 18 250 Td (Synthetic page ${i+1}) Tj ET\n"
+                obj("<< /Length ${line.length} >>\nstream\n${line}endstream")
+            }
+            offsets+=pdf.filePointer
+            val end="\nendstream\nendobj\n"
+            val table="xref\n0 31\n0000000000 65535 f \n"+offsets.joinToString(""){it.toString().padStart(10,'0')+" 00000 n \n"}+
+                "trailer\n<< /Size 31 /Root 1 0 R >>\nstartxref\n"
+            val eof="\n%%EOF\n"
+            val xref=MAX_ORIGINAL_BYTES-table.length-9-eof.length
+            val prefix="30 0 obj\n<< /Length "
+            val suffix=" >>\nstream\n"
+            val padding=xref-end.length-pdf.filePointer-prefix.length-9-suffix.length
+            pdf.writeBytes(prefix+padding+suffix)
+            pdf.seek(pdf.filePointer+padding)
+            pdf.writeBytes(end+table+xref+eof)
+            check(pdf.length()==MAX_ORIGINAL_BYTES)
+        }
+    }
+
+    private suspend fun largeCheck(){
+        val c=targetContext
+        val store=c.app().store
+        val file=File(c.cacheDir,"camera/boundary.pdf")
+        val backup=File(c.cacheDir,"camera/boundary.zip")
+        fun uri(f:File)=FileProvider.getUriForFile(c,"${c.packageName}.files",f)
+        val draft=store.createDraft()
+        fun doc()=store.state.value.documents.first{it.id==draft.id}
+        try{
+            boundaryPdf(file)
+            store.addPages(draft.id,uri(file))
+            check(doc().pages.size==13 && store.original(doc()).length()==MAX_ORIGINAL_BYTES)
+            check(Recognition(c).pageImage(doc(),doc().pages.last()).startsWith("data:image/jpeg;base64,"))
+            java.io.RandomAccessFile(file,"rw").use{it.setLength(MAX_ORIGINAL_BYTES+1)}
+            check(runCatching{store.addPages(draft.id,uri(file))}.exceptionOrNull()?.message?.contains("100 МБ")==true)
+            check(doc().pages.size==13)
+            store.finishDraft(draft.id,"Synthetic")
+            for(invalid in listOf(emptySet(),setOf(0),setOf(14))){
+                check(runCatching{store.beginOcr(draft.id,"invalid",selection=invalid)}.isFailure)
+            }
+            val submitted=mutableListOf<Int>()
+            suspend fun runBatch(job:String,numbers:List<Int>){
+                check(processBatch(store,doc(),job,numbers,{page,_->
+                    val n=page.pdfIndex+1
+                    synchronized(submitted){submitted+=n}
+                    Extraction(title="Page $n",summary="Report $n",pages=listOf(PageText(1,"$job $n")),
+                        tasks=listOf(SuggestedTask("Task $n",evidence="Evidence $n",sourcePage=1)))
+                },{}).isEmpty())
+            }
+            val subset=setOf(13,2,7)
+            store.beginOcr(draft.id,"subset",selection=subset)
+            runBatch("subset",doc().ocr!!.pending)
+            check(submitted.sorted()==subset.sorted())
+            val extracted=doc().extraction!!
+            check(extracted.pages.map{it.page}==listOf(2,7,13) && extracted.tasks.map{it.sourcePage}==listOf(2,7,13))
+            check(defaultSelection(13,null,extracted)==(1..13).toSet()-subset)
+            store.beginOcr(draft.id,"more",selection=setOf(1,7))
+            runBatch("more",listOf(1,7))
+            check(doc().extraction!!.pages.map{it.text}==listOf("more 1","subset 2","more 7","subset 13"))
+            submitted.clear()
+            store.beginOcr(draft.id,"all")
+            val groups=doc().ocr!!.pending.chunked(OCR_PARALLELISM)
+            check(groups.map{it.size}==listOf(6,6,1))
+            for(group in groups)runBatch("all",group)
+            check(submitted.sorted()==(1..13).toList() && doc().extraction!!.pages.size==13)
+            Backups.export(c,uri(backup))
+            val prepared=Backups.prepare(c,uri(backup))
+            try{
+                store.deleteDocument(doc())
+                check(Backups.restore(c,prepared).documents==1)
+                check(doc().pages.size==13 && store.original(doc()).length()==MAX_ORIGINAL_BYTES)
+                check(doc().extraction!!.tasks.last().sourcePage==13)
+            }finally{prepared.close()}
+        }finally{
+            store.deleteDocument(draft)
+            file.delete()
+            backup.delete()
+        }
     }
 
     /** Opt-in only. Install the six synthetic benchmark JPEGs in the test cache. */
@@ -386,7 +500,13 @@ class MvpInstrumentation:Instrumentation(){
                 listOf("SYNTHETIC TEST DOCUMENT - PAGE 1 OF 2", "Patient: TEST PERSON", "Date: 2026-12-04", "Blood test", "Glucose: 5.2 mmol/L"),
                 listOf("SYNTHETIC TEST DOCUMENT - PAGE 2 OF 2", "Date: 2026-12-04", "Doctor recommendation:", "Repeat appointment on 2026-12-18.")
             )
-            for(page in lines){
+            val fixture=if(sparse)(1..13).map{n->when(n){
+                1->lines[0].drop(1)+"Synthetic sample 1"
+                13->lines[1].drop(1)+"Synthetic sample 13"
+                else->listOf("Synthetic sample $n","Date: 2026-12-04","Blood test","Glucose: 5.2 mmol/L",
+                    if(n%2==0)"EXCLUDED" else "INCLUDED")
+            }}else lines
+            for(page in fixture){
                 val bitmap=Bitmap.createBitmap(1200,1600,Bitmap.Config.ARGB_8888);val canvas=android.graphics.Canvas(bitmap);canvas.drawColor(android.graphics.Color.WHITE)
                 val paint=android.graphics.Paint().apply{color=android.graphics.Color.BLACK;textSize=34f;isAntiAlias=true}
                 page.forEachIndexed{i,line->canvas.drawText(line,50f,100f+i*100f,paint)}
@@ -395,17 +515,19 @@ class MvpInstrumentation:Instrumentation(){
             }
             store.finishDraft(draft.id,"Cloud Test")
             val imported=store.state.value.documents.first{it.id==draft.id}
-            RecognitionWork.enqueue(c,imported)
+            val selection=if(sparse)(1..13 step 2).toSet() else setOf(1,2)
+            RecognitionWork.enqueue(c,imported,selection)
             withTimeout(540000){while(store.state.value.documents.first{it.id==imported.id}.ocrBusy())delay(250)}
             val completed=store.state.value.documents.first{it.id==imported.id}
             check(completed.ocrState.isEmpty())
             val extraction=completed.extraction ?: error("Worker did not save extraction")
             check(extraction.date=="2026-12-04" && (extraction.text.contains("5.2") || extraction.text.contains("5,2")))
-            check(extraction.pages.size==2 && extraction.pages.all{it.status=="ok"})
-            check(extraction.tasks.any{it.date=="2026-12-18" && it.sourcePage==2})
+            check(extraction.pages.map{it.page}==selection.toList() && extraction.pages.all{it.status=="ok"})
+            check(!extraction.text.contains("EXCLUDED"))
+            check(extraction.tasks.any{it.date=="2026-12-18" && it.sourcePage==selection.last()})
             store.saveExtraction(imported.id,extraction,imported.revision)
             val reopened=Store(c);reopened.load()
-            check(reopened.state.value.documents.first{it.id==imported.id}.extraction!!.pages.size==2)
+            check(reopened.state.value.documents.first{it.id==imported.id}.extraction!!.pages.size==selection.size)
             check(reopened.state.value.tasks.none{it.documentId==imported.id})
         }finally{doc?.let{RecognitionWork.cancel(c,it);store.deleteDocument(it)};file.delete();recognition.configure(previousUrl,previousToken)}
     }

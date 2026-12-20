@@ -3,31 +3,64 @@ package dev.aliva.app
 import kotlinx.serialization.Serializable
 import java.util.UUID
 
-/** An ordered prefix of one immutable revision; requestId always belongs to the next page. */
+@Serializable
+data class PageDetail(val title:String,val date:String?,val category:String,val summary:String,val tasks:List<SuggestedTask> = emptyList())
+
+/** Numbers are one-based positions in the original revision, including for sparse selections. */
 @Serializable
 data class OcrProgress(
     val revision:Int,
     val total:Int,
     val done:List<Extraction> = emptyList(),
-    val requestId:String = UUID.randomUUID().toString()
+    val requestId:String? = null, // 0.1.9: one key for the next page of an ordered prefix
+    val selected:List<Int> = emptyList(),
+    val requestIds:Map<Int,String> = emptyMap()
 ) {
     val label get()="Готово: ${done.size} из $total"
-    val next get()=done.size+1
-    fun append(page:Extraction):OcrProgress {
-        require(done.size<total && page.pages.singleOrNull()?.page==1)
-        return copy(done=done+page.copy(text=""),requestId=UUID.randomUUID().toString())
+    val pending get()=selected.filter{it in requestIds}
+
+    fun upgraded():OcrProgress{
+        if(selected.isNotEmpty())return this
+        val numbers=(1..total).toList()
+        return copy(selected=numbers,done=done.mapIndexed{i,e->
+            e.copy(pages=listOf(e.pages.single().copy(page=i+1)))
+        },requestIds=numbers.drop(done.size).associateWith{n->
+            if(n==done.size+1 && requestId!=null)requestId else newKey()
+        },requestId=null)
     }
 
-    fun combine():Extraction {
-        require(done.size==total && total in 1..10)
-        val pages=done.mapIndexed{i,e->e.pages.single().copy(page=i+1)}
-        val readable=done.filter{it.pages.single().status!="unreadable"}
-        val first=readable.firstOrNull() ?: done.first()
+    fun renew(numbers:Set<Int>)=if(numbers.isEmpty())this else copy(
+        requestIds=requestIds.mapValues{(n,key)->if(n in numbers)newKey() else key}
+    )
+
+    fun append(number:Int,page:Extraction):OcrProgress{
+        require(number in requestIds && page.pages.singleOrNull()?.page==1)
+        val saved=page.copy(text="",pages=listOf(page.pages.single().copy(page=number,detail=null)))
+        return copy(done=(done+saved).sortedBy{it.pages.single().page},requestIds=requestIds-number)
+    }
+
+    fun combine(previous:Extraction?=null):Extraction {
+        require(total>0 && requestIds.isEmpty() && done.map{it.pages.single().page}==selected)
+        // Keep untouched pages only when the caller has verified the document revision.
+        val replaced=selected.toSet()
+        val old=if(previous==null)emptyList() else {
+            val tasksByPage=previous.tasks.groupBy{it.sourcePage}
+            previous.pages.filterNot{it.page in replaced}.map{page->
+                // Keep per-page evidence before document-wide deduplication. The same
+                // recommendation may survive on another page when one is replaced.
+                val info=page.detail ?: PageDetail(previous.title,previous.date,previous.category,
+                    "",tasksByPage[page.page].orEmpty())
+                Extraction(title=info.title,date=info.date,category=info.category,summary=info.summary,
+                    pages=listOf(page),tasks=info.tasks)
+            }
+        }
+        val ordered=(old+done).sortedBy{it.pages.single().page}
+        val pages=ordered.map{e->e.pages.single().copy(detail=PageDetail(e.title,e.date,e.category,e.summary,e.tasks))}
+        val readable=ordered.filter{it.pages.single().status!="unreadable"}
+        val first=readable.firstOrNull() ?: ordered.first()
         val summaries=readable.map{it.summary.trim()}.filter{it.isNotBlank()}.distinct()
-        val tasks=done.flatMapIndexed{i,e->
-            if(pages[i].status=="unreadable") emptyList()
-            else e.tasks.map{it.copy(sourcePage=i+1)}
-        }.distinctBy{listOf(it.title.trim(),it.evidence.trim().replace(Regex("\\s+")," "),it.date)}
+        val tasks=readable.flatMap{e->e.tasks.map{it.copy(sourcePage=e.pages.single().page)}}
+            .distinctBy{listOf(it.title.trim(),it.evidence.trim().replace(Regex("\\s+")," "),it.date)}
         return first.copy(
             date=readable.mapNotNull{it.date}.distinct().singleOrNull(),
             category=readable.firstOrNull{it.category!="Другое"}?.category ?: "Другое",
@@ -36,6 +69,19 @@ data class OcrProgress(
             tasks=tasks
         )
     }
+
+    companion object{
+        private fun newKey()=UUID.randomUUID().toString()
+        fun start(revision:Int,count:Int,selection:Set<Int>?,previous:OcrProgress?):OcrProgress{
+            val saved=previous?.done.orEmpty()
+            val ready=saved.map{it.pages.single().page}.toSet()
+            val requested=selection ?: previous?.selected?.toSet() ?: (1..count).toSet()
+            val numbers=(requested+ready).sorted()
+            require(numbers.isNotEmpty() && numbers.first()>=1 && numbers.last()<=count){"Выберите страницы документа"}
+            return OcrProgress(revision,numbers.size,done=saved,selected=numbers,
+                requestIds=numbers.filterNot{it in ready}.associateWith{previous?.requestIds?.get(it) ?: newKey()})
+        }
+    }
 }
 
-class PageFailure(val reason:String,val transient:Boolean=false,val renew:Boolean=false):Exception(reason)
+class PageFailure(val reason:String,val transient:Boolean=false,val renew:Boolean=false,val quota:Boolean=false):Exception(reason)

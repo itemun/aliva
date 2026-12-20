@@ -16,10 +16,18 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
-@Serializable private data class RecognitionRequest(val images:List<String>)
+@Serializable private data class RecognitionRequest(val pageId:String,val action:String?=null,val images:List<String> = emptyList())
 class Recognition(private val c:Context){
     private val prefs=c.getSharedPreferences("aliva-recognition",Context.MODE_PRIVATE)
-    val url get()=prefs.getString("url",null)?.takeIf{it.isNotBlank()} ?: "https://api.aliva.dev:8443"
+    init {
+        if(!prefs.getBoolean("ruDefault",false)){
+            val previous=prefs.getString("url",null)?.trim()?.trimEnd('/')
+            val edit=prefs.edit().putBoolean("ruDefault",true)
+            if(previous==OLD_URL)edit.putString("url",DEFAULT_URL)
+            edit.apply()
+        }
+    }
+    val url get()=prefs.getString("url",null)?.takeIf{it.isNotBlank()} ?: DEFAULT_URL
     val token get()=prefs.getString("token","")!!
     val configured get()=url.isNotBlank() && token.isNotBlank()
     fun configure(url:String,token:String){
@@ -45,38 +53,92 @@ class Recognition(private val c:Context){
         }}}
         val bitmap=decodePageBitmap(file);return try{encode(bitmap)}finally{bitmap.recycle()}
     }
-    suspend fun recognize(d:Document):Extraction=withContext(Dispatchers.IO){
-        check(configured){"Подключите распознавание в настройках. Документ уже сохранён на телефоне."}
-        val pages=c.app().store.pages(d)
-        require(pages.size in 1..10){"Для распознавания нужен документ от 1 до 10 страниц"}
-        val images=mutableListOf<String>();val positions=mutableListOf<Int>();val failed=mutableListOf<PageText>()
-        pages.forEachIndexed{i,p->try{images+=pageImage(d,p);positions+=i+1}catch(e:Exception){failed+=PageText(i+1,"[Не удалось прочитать страницу]","unreadable")}}
-        check(images.isNotEmpty()){"Не удалось прочитать страницы. Оригиналы сохранены — попробуйте переснять их."}
-        val body=json.encodeToString(RecognitionRequest(images))
-        require(body.length<=18*1024*1024){"Документ слишком большой для распознавания"}
-        val request=Request.Builder().url("$url/v1/recognize").header("Authorization","Bearer $token").post(body.toRequestBody("application/json".toMediaType())).build()
-        val client=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            .connectTimeout(15,TimeUnit.SECONDS).writeTimeout(40,TimeUnit.SECONDS)
-            .readTimeout(95,TimeUnit.SECONDS).callTimeout(110,TimeUnit.SECONDS).build()
+    // Freeze the endpoint for this worker, including result acknowledgement.
+    private val endpoint by lazy { url }
+    private val credential by lazy { token }
+
+    private suspend fun send(payload:RecognitionRequest):Pair<Int,String> {
+        val request=Request.Builder().url("$endpoint/v1/recognize")
+            .header("Authorization","Bearer $credential")
+            .post(json.encodeToString(payload).toRequestBody("application/json".toMediaType())).build()
         val call=client.newCall(request)
-        val result=suspendCancellableCoroutine<String>{continuation->
-            continuation.invokeOnCancellation{call.cancel()}
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation{ call.cancel() }
             call.enqueue(object:Callback{
-                override fun onFailure(call:Call,e:java.io.IOException){if(continuation.isActive)continuation.resumeWith(Result.failure(e))}
+                override fun onFailure(call:Call,e:java.io.IOException){
+                    continuation.resumeWith(Result.failure(e))
+                }
                 override fun onResponse(call:Call,response:Response){
-                    val value=runCatching{response.use{
-                        check(it.isSuccessful){when(it.code){401->"Проверьте код доступа к распознаванию";429->"Сервис занят. Попробуйте позже";else->"Распознавание недоступно. Оригинал сохранён; можно повторить."}}
-                        it.body?.string() ?: error("Пустой ответ сервера")
-                    }}
-                    if(continuation.isActive)continuation.resumeWith(value)
+                    continuation.resumeWith(runCatching { response.use {
+                        val body=it.peekBody(1_048_577L).string()
+                        if(body.toByteArray().size>1_048_576)throw PageFailure("Ответ слишком большой")
+                        it.code to body
+                    } })
                 }
             })
         }
-            check(result.length<=250000){"Ответ слишком большой"}
-            val extraction=json.decodeFromString<Extraction>(result)
-            check(extraction.pages.size==images.size && extraction.pages.map{it.page}.sorted()==(1..images.size).toList()){"Сервер не вернул все страницы. Оригиналы сохранены, повторите распознавание."}
-            val mapped=(extraction.pages.map{it.copy(page=positions[it.page-1])}+failed).sortedBy{it.page}
-            extraction.copy(pages=mapped,text=mapped.joinToString("\n\n"){"Страница ${it.page}\n${it.text}"},tasks=extraction.tasks.map{t->t.copy(sourcePage=t.sourcePage?.let{positions.getOrNull(it-1)})})
+    }
+
+    suspend fun recognizePage(d:Document,page:DocumentPage,id:String):Extraction=withContext(Dispatchers.IO){
+        if(!configured)throw PageFailure("Подключите распознавание в настройках.")
+        val poll=RecognitionRequest(pageId=id,action="status")
+        var upload=false
+        var sent=false
+        while(true){
+            ensureActive()
+            val payload=if(upload){
+                val image=try{pageImage(d,page)}catch(e:Exception){
+                    throw PageFailure("Не удалось открыть страницу. Проверьте оригинал или переснимите её.")
+                }
+                if(image.length>5*1024*1024)throw PageFailure("Фото слишком большое. Переснимите страницу.")
+                sent=true
+                RecognitionRequest(pageId=id,images=listOf(image))
+            }else poll
+            val (code,body)=send(payload)
+            when(code){
+                200->{
+                    val result=try{json.decodeFromString<Extraction>(body)}catch(e:Exception){
+                        throw PageFailure("Не удалось прочитать ответ сервера.",renew=true)
+                    }
+                    val p=result.pages.singleOrNull()
+                    if(p?.page!=1 || p.status !in listOf("ok","partial","unreadable") ||
+                        result.tasks.any{it.sourcePage!=null && it.sourcePage!=1})
+                        throw PageFailure("Сервер вернул неполную страницу.",renew=true)
+                    return@withContext result
+                }
+                202->{upload=false;delay(3000)}
+                400,404->{
+                    // Missing job after expiry/restart, or a previous synchronous server.
+                    if(!upload && !sent)upload=true
+                    else throw PageFailure("Сервер не принял страницу. Проверьте подключение.",transient=code==404)
+                }
+                401,403->throw PageFailure("Проверьте код доступа к распознаванию в профиле.")
+                409,410->throw PageFailure("Запрос устарел. Продолжите распознавание.",renew=true)
+                413->throw PageFailure("Фото слишком большое. Переснимите страницу.")
+                429->throw PageFailure("Сервис занят.",transient=true)
+                502->if(body.contains("\"invalid_result\""))throw PageFailure("Не удалось разобрать ответ модели.",renew=true)
+                    else throw PageFailure("Сервис временно недоступен.",transient=true)
+                503,504->throw PageFailure(if(code==504)"Модель не успела ответить." else "Модель временно недоступна.",
+                    transient=true,renew=body.contains("\"provider_timeout\"") || body.contains("\"provider_unavailable\""))
+                else->throw PageFailure("Не удалось получить ответ сервера.",transient=code in 500..599)
+            }
+        }
+        @Suppress("UNREACHABLE_CODE") error("unreachable")
+    }
+
+    suspend fun acknowledge(id:String){
+        // A missing receipt is harmless: the cache also expires on the server.
+        try{withTimeoutOrNull(4000){send(RecognitionRequest(pageId=id,action="ack"))}}
+        catch(e:CancellationException){throw e}
+        catch(_:Exception){ /* checkpoint already committed */ }
+    }
+    companion object {
+        const val DEFAULT_URL="https://api-ru.aliva.dev:9443"
+        const val OLD_URL="https://api.aliva.dev:8443"
+        private val client=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            .connectTimeout(15,TimeUnit.SECONDS).writeTimeout(40,TimeUnit.SECONDS)
+            .readTimeout(100,TimeUnit.SECONDS).callTimeout(120,TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false).build()
     }
 }
 

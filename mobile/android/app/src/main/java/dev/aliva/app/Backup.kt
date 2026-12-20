@@ -24,7 +24,7 @@ object Backups {
         val tmp=File(c.cacheDir,"backup-export-${UUID.randomUUID()}.zip")
         try{
             c.app().store.snapshot{lib->
-                val library=lib.copy(documents=lib.documents.map{it.copy(ocrState=if(it.ocrBusy())"failed" else it.ocrState,ocrJobId=null,ocrError=if(it.ocrBusy())"Распознавание не переносится в копию. Его можно запустить снова." else it.ocrError)})
+                val library=lib.copy(documents=lib.documents.map{it.copy(ocrState=if(it.ocrBusy())"failed" else it.ocrState,ocrJobId=null,ocr=null,ocrError=if(it.ocrBusy())"Распознавание не переносится в копию. Его можно запустить снова." else it.ocrError)})
                 val metadata=File(c.cacheDir,"backup-library-${UUID.randomUUID()}.json")
                 try{
                     metadata.writeText(json.encodeToString(library))
@@ -94,7 +94,7 @@ object Backups {
                 }
                 val groups=current.groups+incoming.groups.filter{g->current.groups.none{it.id==g.id}}
                 val docs=current.documents+incoming.documents.filter{d->current.documents.none{it.id==d.id}}.map{d->d.copy(
-                    filename=names[d.filename] ?: "",pages=d.pages.map{it.copy(filename=names.getValue(it.filename))},ocrJobId=null,ocrState=if(d.ocrBusy())"failed" else d.ocrState,
+                    filename=names[d.filename] ?: "",pages=d.pages.map{it.copy(filename=names.getValue(it.filename))},ocrJobId=null,ocr=null,ocrState=if(d.ocrBusy())"failed" else d.ocrState,
                     groupId=d.groupId?.takeIf{id->groups.any{it.id==id && it.person==d.person}},resultForTaskId=d.resultForTaskId?.takeIf{id->tasks.any{it.id==id && it.person==d.person}})}
                 Library(docs,tasks,groups.filter{g->docs.any{it.groupId==g.id}})
             };committed=true}

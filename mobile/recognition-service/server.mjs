@@ -1,5 +1,5 @@
 import http from 'node:http';
-import {timingSafeEqual} from 'node:crypto';
+import {createHash,timingSafeEqual} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 
 const MAX_BODY=18*1024*1024;
@@ -57,17 +57,49 @@ export function validateInput(value){
   return value.images;
 }
 export async function recognize(images,config,fetchImpl=fetch){
-  const response=await fetchImpl(`${config.base}/chat/completions`,{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${config.key}`,'Content-Type':'application/json'},signal:AbortSignal.timeout(85000),body:JSON.stringify({model:config.model,store:false,...(config.reasoningEffort?{reasoning_effort:config.reasoningEffort}:{}),messages:[{role:'system',content:prompt},{role:'user',content:images.flatMap((url,i)=>[{type:'text',text:`Страница ${i+1} из ${images.length}`},{type:'image_url',image_url:{url,detail:'high'}}])}],response_format:{type:'json_schema',json_schema:{name:'medical_document',strict:true,schema}},max_completion_tokens:12000})});
-  if(!response.ok)throw new Error('provider unavailable');
+  const response=await fetchImpl(`${config.base}/chat/completions`,{method:'POST',redirect:'error',headers:{Authorization:`Bearer ${config.key}`,'Content-Type':'application/json'},signal:AbortSignal.timeout(config.asyncPage?240000:85000),body:JSON.stringify({model:config.model,store:false,...(config.reasoningEffort?{reasoning_effort:config.reasoningEffort}:{}),messages:[{role:'system',content:prompt},{role:'user',content:images.flatMap((url,i)=>[{type:'text',text:`Страница ${i+1} из ${images.length}`},{type:'image_url',image_url:{url,detail:'high'}}])}],response_format:{type:'json_schema',json_schema:{name:'medical_document',strict:true,schema}},max_completion_tokens:12000})});
+  if(!response.ok)throw new ProviderFailure('provider_unavailable',503);
   const data=await response.json();const choice=data.choices?.[0];
   if(choice?.finish_reason!=='stop' || choice.message?.refusal || typeof choice.message?.content!=='string')throw new Error('incomplete result');
   return validateResult(JSON.parse(choice.message.content),images.length);
 }
-export function createServer({accessToken,recognizer}){
+class ProviderFailure extends Error {
+  constructor(code,status){super(code);this.code=code;this.status=status;}
+}
+const pageKey=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const completedLifetime=15*60*1000;
+
+export function createServer({accessToken,recognizer,now=Date.now}){
   if(!accessToken || accessToken.length<32)throw new Error('ALIVA_ACCESS_TOKEN must have at least 32 characters');
-  let busy=0;let windowStart=Date.now();let count=0;
-  return http.createServer(async(req,res)=>{
-    const send=(code,data)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});res.end(JSON.stringify(data));};
+  // A random UUID is a page capability, scoped to this authenticated service.
+  // Never put it in a URL/log. Only a digest and the result survive inference, in RAM.
+  const jobs=new Map();
+  let reading=0,busy=0,windowStart=now(),count=0;
+  function expire(){
+    for(const [id,job] of jobs)if(job.expires<=now())jobs.delete(id);
+  }
+  function capacity(){
+    if(now()-windowStart>=3600000){windowStart=now();count=0;}
+    return busy<2 && count<60;
+  }
+  async function infer(images,asyncPage){
+    ++busy;++count;
+    try{
+      const data=await recognizer(images,{asyncPage});
+      return {code:200,body:validateResult(data,images.length)};
+    }catch(e){
+      if(!asyncPage)return {code:502,body:{error:'recognition_failed'}};
+      if(e instanceof ProviderFailure)return {code:e.status,body:{error:e.code}};
+      if(e.name==='TimeoutError')return {code:504,body:{error:'provider_timeout'}};
+      if(e instanceof TypeError && e.cause)return {code:503,body:{error:'provider_unavailable'}};
+      return {code:502,body:{error:'invalid_result'}};
+    }finally{--busy;}
+  }
+  const server=http.createServer(async(req,res)=>{
+    const send=(code,data)=>{
+      res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+      res.end(JSON.stringify(data));
+    };
     if(req.url==='/health' && req.method==='GET')return send(200,{status:'ok'});
     const statusRequest=req.url==='/v1/status' && req.method==='GET';
     if(!statusRequest && (req.url!=='/v1/recognize' || req.method!=='POST'))return send(404,{error:'not_found'});
@@ -76,16 +108,51 @@ export function createServer({accessToken,recognizer}){
     if(statusRequest)return send(200,{status:'ok'});
     if(!req.headers['content-type']?.startsWith('application/json'))return send(415,{error:'json_required'});
     if(Number(req.headers['content-length'] || 0)>MAX_BODY)return send(413,{error:'too_large'});
-    if(Date.now()-windowStart>3600000){windowStart=Date.now();count=0;}
-    if(busy>=2 || count>=60)return send(429,{error:'try_later'});
-    busy++;count++;
+    if(reading>=2)return send(429,{error:'try_later'});
+    ++reading;
     try{
       const chunks=[];let total=0;
       for await(const chunk of req){total+=chunk.length;if(total>MAX_BODY){send(413,{error:'too_large'});req.destroy();return;}chunks.push(chunk);}
-      let images;try{images=validateInput(JSON.parse(Buffer.concat(chunks).toString('utf8')));}catch{return send(400,{error:'invalid_document'});}
-      try{send(200,validateResult(await recognizer(images),images.length));}catch{send(502,{error:'recognition_failed'});}
-    }catch{if(!res.headersSent)send(400,{error:'request_failed'});}finally{busy--;}
+      const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const id=input?.pageId;
+      if(id===undefined){
+        if(!capacity())return send(429,{error:'try_later'});
+        // Keep the synchronous contract for installed versions.
+        const reply=await infer(validateInput(input),false);
+        return send(reply.code,reply.body);
+      }
+      if(typeof id!=='string'||!pageKey.test(id))return send(400,{error:'invalid_id'});
+      expire();
+      const existing=jobs.get(id);
+      if(input.action==='ack'){
+        if(existing?.reply){existing.reply={code:410,body:{error:'received'}};}
+        return send(200,{status:'ok'});
+      }
+      if(input.action==='status'){
+        if(!existing)return send(404,{error:'unknown_page'});
+      }else{
+        const images=validateInput(input);
+        if(input.action!=null||images.length!==1)return send(400,{error:'invalid_document'});
+        const hash=createHash('sha256').update(images[0]).digest('hex');
+        if(existing && existing.hash!==hash)return send(409,{error:'different_page'});
+        if(!existing){
+          if(!capacity()||jobs.size>=120)return send(429,{error:'try_later'});
+          const job={hash,expires:Infinity};
+          jobs.set(id,job);
+          const started=now();
+          void infer(images,true).then(reply=>{
+            job.reply=reply;
+            job.expires=now()+completedLifetime;
+            console.info('page',reply.code,reply.body.error??'ok',now()-started,'ms');
+          });
+        }
+      }
+      return existing?.reply ? send(existing.reply.code,existing.reply.body) : send(202,{status:'running'});
+    }catch{if(!res.headersSent)send(400,{error:'invalid_document'});}finally{--reading;}
   });
+  const timer=setInterval(expire,30000).unref();
+  server.once('close',()=>{clearInterval(timer);jobs.clear();});
+  return server;
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   const base=(process.env.LLM_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/,'');
@@ -94,7 +161,13 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   if(!key || !model)throw new Error('Set LLM_API_KEY and LLM_MODEL on this server');
   const reasoningEffort=process.env.LLM_REASONING_EFFORT || undefined;
   if(reasoningEffort && !['none','low','medium','high','xhigh','max'].includes(reasoningEffort))throw new Error('Invalid LLM_REASONING_EFFORT');
-  const server=createServer({accessToken:process.env.ALIVA_ACCESS_TOKEN,recognizer:images=>recognize(images,{base,key,model,reasoningEffort})});
+  const pageModel=process.env.LLM_PAGE_MODEL || model;
+  const server=createServer({
+    accessToken:process.env.ALIVA_ACCESS_TOKEN,
+    recognizer:(images,{asyncPage})=>recognize(images,{
+      base,key,model:asyncPage?pageModel:model,reasoningEffort,asyncPage
+    })
+  });
   server.requestTimeout=100000;server.headersTimeout=15000;
   server.listen(Number(process.env.PORT || 3101),process.env.HOST || '127.0.0.1',()=>console.log('Aliva recognition service started'));
 }

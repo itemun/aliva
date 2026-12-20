@@ -188,7 +188,10 @@ class MainActivity:ComponentActivity(){
         AlertDialog(onDismissRequest=cancel,title={Text("Страницы одного документа")},text={Text("Выберите фото или PDF одного заключения — они сохранятся одной карточкой. Для самостоятельных исследований создавайте отдельные документы.")},confirmButton={TextButton({filesHint=null;pickerTarget=id;picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}){Text("Выбрать страницы")}},dismissButton={TextButton(cancel){Text("Отмена")}})
     }
     if(viewer!=null && current!=null)PagesViewer(current,viewer!!){viewer=null}
-    cloudConfirm?.let{doc->AlertDialog(onDismissRequest={cloudConfirm=null},title={Text("Распознать документ?")},text={Text("Страницы этого документа будут отправлены облачному сервису распознавания. Оригинал останется на телефоне. Проверьте результат перед сохранением задач.")},confirmButton={TextButton({cloudConfirm=null;runAction{RecognitionWork.enqueue(c,doc)}}){Text("Распознать")}},dismissButton={TextButton({cloudConfirm=null}){Text("Отмена")}})}
+    cloudConfirm?.let{doc->AlertDialog(onDismissRequest={cloudConfirm=null},title={Text(if(doc.ocr!=null)"Продолжить распознавание?" else "Распознать документ?")},text={
+        val prefix=doc.ocr?.let{"${it.label}. Уже готовые страницы отправлять не будем. "} ?: ""
+        Text(prefix+"Страницы отправляются в облачный сервис по одной. При обрыве связи Aliva попробует продолжить автоматически. Оригинал останется на телефоне. Проверьте результат перед сохранением задач.")
+    },confirmButton={TextButton({cloudConfirm=null;runAction{RecognitionWork.enqueue(c,doc)}}){Text(if(doc.ocr==null)"Распознать" else "Продолжить")}},dismissButton={TextButton({cloudConfirm=null}){Text("Отмена")}})}
     remove?.let{doc->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить документ?")},text={Text("Оригинал и распознанные данные будут удалены с телефона. Связанные задачи останутся без вложения.")},confirmButton={TextButton({remove=null;if(demo)documentId=null else runAction{RecognitionWork.cancel(c,doc);store.deleteDocument(doc);documentId=null;editingPages=false}}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
     if(resultLink && current!=null)ResultTaskSheet(current,library.tasks,onDismiss={resultLink=false},onSave={id,complete->
         if(demo){preview=preview.copy(documents=preview.documents.map{if(it.id==current.id)it.copy(resultForTaskId=id)else it},tasks=preview.tasks.map{if(it.id==id && complete)it.copy(done=true)else it});resultLink=false}
@@ -277,7 +280,7 @@ class MainActivity:ComponentActivity(){
             groups.firstOrNull{it.id==d.groupId}?.let{Tag(it.name)}
             Tag(documentPageCount(d)?.let{pageCountLabel(it)} ?: "Страниц: —")
             if(d.reviewed && d.category!="Другое")Tag(d.category)
-            Tag(if(d.draft)"Черновик" else if(d.stale())"Страницы изменились" else if(d.ocrBusy())(if(d.ocrState=="queued")"В очереди · ожидает сети" else "Распознаётся…") else if(d.ocrState=="failed")"Распознавание прервано" else if(d.extraction?.pages?.any{it.status!="ok"}==true)"Есть неразборчивые страницы" else if(d.reviewed)"Реквизиты подтверждены" else if(d.extraction!=null)"Нужно проверить данные" else "Сохранён · не распознан")
+            Tag(if(d.draft)"Черновик" else if(d.ocrBusy())((if(d.ocrState=="queued")"В очереди" else "Распознаём")+(d.ocr?.let{" · ${it.done.size} из ${it.total}"} ?: "")) else if(d.ocrState=="failed")"Распознавание приостановлено" else if(d.stale())"Страницы изменились" else if(d.extraction?.pages?.any{it.status!="ok"}==true)"Есть неразборчивые страницы" else if(d.reviewed)"Реквизиты подтверждены" else if(d.extraction!=null)"Нужно проверить данные" else "Сохранён · не распознан")
         }
     }}
     }
@@ -308,10 +311,40 @@ class MainActivity:ComponentActivity(){
     }
     OriginalCard(d,onOpen)
     TextButton(onPages,enabled=!recognizing){Text("Изменить страницы")}
-    if(d.ocrState=="failed")Panel{Text(d.ocrError.ifBlank{"Распознавание прервано. Оригиналы сохранены."});TextButton(onRecognize){Text("Повторить распознавание")}}
+    if(recognizing || d.ocrState=="failed")Panel{
+        val progress=d.ocr
+        if(recognizing)Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+            CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp)
+            Text(when{
+                d.ocrState=="queued"->"В очереди"
+                progress==null->"Распознаём документ"
+                progress.next>progress.total->"Собираем документ"
+                else->"Распознаём страницу ${progress.next} из ${progress.total}"
+            },style=MaterialTheme.typography.titleMedium)
+        }
+        if(d.ocrError.isNotBlank())Text(d.ocrError)
+        if(progress!=null){
+            LinearProgressIndicator(progress={progress.done.size.toFloat()/progress.total},modifier=Modifier.fillMaxWidth())
+            Caption(progress.label)
+            if(progress.done.isNotEmpty()){
+                var show by remember(d.id){mutableStateOf(false)}
+                TextButton({show=!show}){Text(if(show)"Скрыть текст" else "Текст готовых страниц")}
+                if(show)progress.done.forEachIndexed{i,page->
+                    Eyebrow("Страница ${i+1}")
+                    Text(page.pages.single().text,style=MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+        if(recognizing){
+            Caption("Можно закрыть экран. Прогресс сохраняется на телефоне.")
+            TextButton(onCancelRecognition){Text("Остановить распознавание")}
+        }else{
+            TextButton(onRecognize){Text(if(progress==null)"Повторить распознавание" else "Продолжить распознавание")}
+        }
+        if(d.extraction!=null)Caption("Ниже — результат предыдущего распознавания.")
+    }
     when{
-        recognizing->Panel{Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp);Text(if(d.ocrState=="queued")"Ожидает сети и обработки" else "Распознаём документ",style=MaterialTheme.typography.titleMedium)};Caption("Оригинал сохранён. Можно выйти из приложения — работа продолжится в фоне. При прерывании появится возможность повторить.");TextButton(onCancelRecognition){Text("Остановить распознавание")}}
-        d.ocrState=="failed"->{}
+        recognizing || d.ocrState=="failed"->{}
         d.stale()->{Caption("Страницы изменились. Ниже — прежний результат распознавания. Созданные задачи сохранены.");Primary("Обновить распознавание",onClick=onRecognize)}
         d.extraction==null->{Primary("Распознать документ",onClick=onRecognize);Caption("Aliva предложит название, дату и задачи из рекомендаций в документе.")}
         else->{
@@ -321,7 +354,7 @@ class MainActivity:ComponentActivity(){
         }
     }
     d.extraction?.let{e->
-        if(e.pages.any{it.status!="ok"})Panel{
+        if(!recognizing && d.ocrState!="failed" && e.pages.any{it.status!="ok"})Panel{
             Text("Распознано не полностью",color=Terra)
             Caption("Проверьте страницы: "+e.pages.filter{it.status!="ok"}.joinToString{it.page.toString()})
             TextButton(onPages){Text("Проверить страницы")}

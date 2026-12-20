@@ -20,7 +20,7 @@ import java.util.UUID
 @Serializable data class PageText(val page:Int,val text:String,val status:String="ok")
 @Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
 @Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
-@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null)
+@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null)
 @Serializable data class Task(val id:String=UUID.randomUUID().toString(),val title:String,val person:String="Я",val due:Long?=null,val remind:Boolean=false,val done:Boolean=false,val documentId:String?=null,val evidence:String="",val notifiedAt:Long?=null,val dateOnly:Boolean=false,val suggestionId:String?=null)
 @Serializable data class ExamGroup(val id:String=UUID.randomUUID().toString(),val name:String,val person:String="Я",val date:String="")
 @Serializable data class Library(val documents:List<Document> = emptyList(),val tasks:List<Task> = emptyList(),val groups:List<ExamGroup> = emptyList())
@@ -114,7 +114,7 @@ class Store(val context:Context) {
                 val old=candidates.firstOrNull{it.title==n.title} ?: candidates.singleOrNull()
                 if(old!=null)n.copy(identity=old.key())else n
             }
-            d.copy(extraction=e.copy(tasks=tasks),metadataConfirmed=d.metadataConfirmed || d.reviewed,reviewed=false,recognizedRevision=d.revision,ocrState="",ocrJobId=null,ocrError="")
+            d.copy(extraction=e.copy(tasks=tasks),metadataConfirmed=d.metadataConfirmed || d.reviewed,reviewed=false,recognizedRevision=d.revision,ocr=null,ocrState="",ocrJobId=null,ocrError="")
         }
     })}}
     private fun deleteUnused(filename:String){
@@ -144,7 +144,7 @@ class Store(val context:Context) {
         }
         return removed
     }
-    private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1)
+    private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1,ocr=null,ocrState="",ocrJobId=null,ocrError="")
     suspend fun addPages(id:String,uri:Uri,replaceId:String?=null)=withContext(Dispatchers.IO){
         val resolver=context.contentResolver;val mime=resolver.getType(uri) ?: ""
         require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются фото JPEG, PNG, WebP и PDF"}
@@ -221,10 +221,32 @@ class Store(val context:Context) {
         }
         state.value.tasks.firstOrNull{it.id==taskId}?.let{Reminders.schedule(context,it)}
     }
-    suspend fun setOcrState(id:String,jobId:String,state:String,message:String=""){
-        change{library->library.copy(documents=library.documents.map{if(it.id==id && it.ocrJobId==jobId)it.copy(ocrState=state,ocrError=message)else it})}
+    suspend fun setOcrState(id:String,jobId:String,state:String,message:String="",renew:Boolean=false){
+        change{library->library.copy(documents=library.documents.map{d->
+            if(d.id!=id || d.ocrJobId!=jobId)d else d.copy(
+                ocrState=state,ocrError=message,ocrJobId=if(state=="failed")null else jobId,
+                ocr=if(renew)d.ocr?.copy(requestId=UUID.randomUUID().toString()) else d.ocr
+            )
+        })}
     }
-    suspend fun beginOcr(id:String,jobId:String){change{library->library.copy(documents=library.documents.map{if(it.id==id)it.copy(ocrState="queued",ocrJobId=jobId,ocrError="")else it})}}
+    suspend fun beginOcr(id:String,jobId:String,revision:Int?=null){
+        change{library->
+            val d=library.documents.first{it.id==id}
+            require(revision==null || d.revision==revision){"Страницы изменились. Подтвердите отправку ещё раз."}
+            val total=pageCount(d)
+            require(total in 1..10){"Для распознавания нужен документ от 1 до 10 страниц"}
+            val progress=d.ocr?.takeIf{it.revision==d.revision && it.total==total} ?: OcrProgress(d.revision,total)
+            library.copy(documents=library.documents.map{if(it.id!=id)it else d.copy(ocr=progress,ocrState="queued",ocrJobId=jobId,ocrError="")})
+        }
+    }
+    suspend fun checkpoint(id:String,job:String,prev:OcrProgress,page:Extraction){
+        change{library->
+            val d=library.documents.first{it.id==id}
+            check(d.ocrJobId==job && d.revision==prev.revision && d.ocr?.requestId==prev.requestId)
+            val updated=prev.append(page)
+            library.copy(documents=library.documents.map{if(it.id!=id)it else d.copy(ocr=updated,ocrError="")})
+        }
+    }
     suspend fun saveGroup(id:String?,name:String,person:String,date:String,documentIds:Set<String>){
         require(name.isNotBlank() && documentIds.isNotEmpty()){"Укажите название и выберите документы"}
         require(validDate(date)){"Проверьте дату обследования"}

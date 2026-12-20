@@ -11,10 +11,16 @@ import java.io.File
 
 /** Local regression suite by default. Explicit cloud=true uses a synthetic fixture only. */
 class MvpInstrumentation:Instrumentation(){
+    private var dense=false
     private var cloud=false
-    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);cloud=arguments?.getString("cloud")=="true";start()}
+    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
     override fun onStart(){
         val result=Bundle()
+        if(cloud && dense){
+            try{runBlocking{denseCheck()};result.putString("stream","PASS: 6 dense pages, 153 rows, 6 tasks on correct pages, saved locally\n");finish(Activity.RESULT_OK,result)}
+            catch(t:Throwable){result.putString("stream","FAIL dense: ${t.javaClass.simpleName} at ${t.stackTrace.firstOrNull()}\n");finish(Activity.RESULT_CANCELED,result)}
+            return
+        }
         if(cloud){
             try{runBlocking{liveCheck()};result.putString("stream","PASS: Android HTTPS, token check, two-page DeepInfra OCR, page text and source page, persistence, no automatic tasks\n");finish(Activity.RESULT_OK,result)}
             catch(t:Throwable){result.putString("stream","FAIL cloud: ${t.javaClass.simpleName}\n");finish(Activity.RESULT_CANCELED,result)}
@@ -77,9 +83,16 @@ class MvpInstrumentation:Instrumentation(){
             val reopened=Store(c);reopened.load();check(reopened.state.value.documents.any{it.id==first.id}){"document must survive reload"}
             val localRecognition=Recognition(c)
             val savedUrl=localRecognition.url;val savedToken=localRecognition.token
+            val prefs=c.getSharedPreferences("aliva-recognition",0)
             try{
+                localRecognition.configure(Recognition.OLD_URL,"synthetic-code")
+                prefs.edit().remove("ruDefault").commit()
+                check(Recognition(c).url==Recognition.DEFAULT_URL && localRecognition.token=="synthetic-code")
+                localRecognition.configure("https://example.test","synthetic-code")
+                prefs.edit().remove("ruDefault").commit()
+                check(Recognition(c).url=="https://example.test")
                 localRecognition.configure(savedUrl,"")
-                check(runCatching{localRecognition.recognize(first)}.isFailure){"recognition must require separate configuration"}
+                check(runCatching{localRecognition.recognizePage(first,store.pages(first).first(),java.util.UUID.randomUUID().toString())}.isFailure){"recognition must require separate configuration"}
             }finally{localRecognition.configure(savedUrl,savedToken)}
             check(store.original(first).readBytes().contentEquals(original)){"recognition failure must preserve original"}
             val extraction=Extraction(title="Test report",date="2026-12-04",text="Repeat appointment",tasks=listOf(SuggestedTask("Repeat appointment",evidence="Repeat appointment")))
@@ -221,12 +234,15 @@ class MvpInstrumentation:Instrumentation(){
             check(again.documents==0 && again.tasks==0 && doc().name=="Newer title"){"restore must be additive and idempotent"}
             prepared.close();backupFile.delete();broken.delete();malicious.delete()
             store.deleteDocument(store.state.value.documents.first{it.id==resultDoc.id})
-            // The durable worker writes a recoverable error without a paid request.
+            resumeCheck()
+            // The durable worker schedules a retry on network errors. Stop it explicitly.
             val rc=Recognition(c);val previousAddress=rc.url;val previousCode=rc.token
             try{
                 rc.configure("https://127.0.0.1:1","synthetic-test")
                 RecognitionWork.enqueue(c,doc())
-                withTimeout(25000){while(doc().ocrBusy())delay(100)}
+                withTimeout(25000){while(!doc().ocrError.contains("автоматически"))delay(100)}
+                check(doc().ocrState=="queued")
+                RecognitionWork.cancel(c,doc())
                 check(doc().ocrState=="failed" && doc().ocrError.isNotBlank())
                 val freshWorkerState=Store(c);freshWorkerState.load();check(freshWorkerState.state.value.documents.first{it.id==draft.id}.ocrState=="failed")
                 store.beginOcr(draft.id,java.util.UUID.randomUUID().toString());RecognitionWork.recover(c)
@@ -240,9 +256,120 @@ class MvpInstrumentation:Instrumentation(){
             if(!account.exists)account.create("test-user","test-password-123")
             check(account.verify("test-user","test-password-123"));check(!account.verify("test-user","wrong-password"))
             check(!validDate("2026-02-30"));check(validDate("2026-12-04"));check(isoMillis("not a date")==null)
-            result.putString("stream","PASS: legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
+            result.putString("stream","PASS: 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
+    private suspend fun resumeCheck(){
+        val c=targetContext
+        val owner=c.app().store
+        val draft=owner.createDraft()
+        val src=File(c.cacheDir,"camera/resume.jpg").apply{parentFile!!.mkdirs()}
+        try{
+            repeat(6){i->
+                val bitmap=Bitmap.createBitmap(32,48,Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(android.graphics.Color.rgb(i*40,35,80))
+                src.outputStream().use{bitmap.compress(Bitmap.CompressFormat.JPEG,90,it)}
+                bitmap.recycle()
+                owner.addPages(draft.id,FileProvider.getUriForFile(c,"${c.packageName}.files",src))
+            }
+            owner.finishDraft(draft.id,"Synthetic")
+            var db=owner
+            fun doc()=db.state.value.documents.first{it.id==draft.id}
+            val pages=doc().pages
+            val calls=mutableListOf<Int>()
+            var job="first"
+            var pending=""
+            suspend fun step(index:Int){
+                processPage(db,doc(),job,index,{page,key->
+                    val n=pages.indexOf(page)+1
+                    calls+=n
+                    if(n==4 && job=="first"){pending=key;throw java.io.IOException()}
+                    if(n==4)check(key==pending){"changed key after interruption"}
+                    val text="Sample $n follow-up"
+                    Extraction(title="T$n",date=if(n==6)"2026-01-02" else "2026-01-01",
+                        pages=listOf(PageText(1,text,if(n==3)"partial" else "ok")),
+                        tasks=if(n>=5)listOf(SuggestedTask("Visit",evidence="follow-up",sourcePage=1)) else emptyList())
+                },{if(index==1 && job=="first")throw CancellationException("after checkpoint")})
+            }
+            db.beginOcr(draft.id,job)
+            step(0)
+            check(runCatching{step(1)}.exceptionOrNull() is CancellationException)
+            step(1);step(2)
+            check(runCatching{step(3)}.exceptionOrNull() is java.io.IOException)
+            db.setOcrState(draft.id,job,"failed","test")
+            db=Store(c);db.load()
+            check(doc().ocr!!.done.size==3 && doc().extraction==null)
+            job="second"
+            db.beginOcr(draft.id,job)
+            for(i in 3..5)step(i)
+            val e=doc().extraction!!
+            check(calls==listOf(1,2,3,4,4,5,6) && doc().ocr==null)
+            check(e.title=="T1" && e.date==null && e.pages.map{it.page}==(1..6).toList())
+            check(e.tasks.single().sourcePage==5 && e.pages[2].status=="partial" && e.text.contains("Страница 6"))
+            db.beginOcr(draft.id,"old")
+            val outdated=doc().ocr!!
+            db.movePage(draft.id,pages.first().id,1)
+            check(doc().ocr==null && !doc().ocrBusy())
+            check(runCatching{db.checkpoint(draft.id,"old",outdated,Extraction(pages=listOf(PageText(1,"Late"))))}.isFailure)
+            check(doc().extraction==e && doc().stale())
+        }finally{owner.load();owner.deleteDocument(draft);src.delete()}
+    }
+
+    /** Opt-in only. Install the six synthetic benchmark JPEGs in the test cache. */
+    private suspend fun denseCheck(){
+        val c=targetContext
+        val store=c.app().store
+        store.load()
+        val credentials=File(c.cacheDir,"cloud-test-connection.json")
+        val config=org.json.JSONObject(credentials.readText())
+        credentials.delete()
+        val rc=Recognition(c)
+        val oldUrl=rc.url
+        val oldCode=rc.token
+        val doc=store.createDraft()
+        fun current()=store.state.value.documents.first{it.id==doc.id}
+        try{
+            rc.configure(Recognition.DEFAULT_URL,config.getString("token"))
+            rc.checkConnection()
+            for(i in 1..6){
+                val file=File(c.cacheDir,"camera/doc-0$i.jpg")
+                store.addPages(doc.id,FileProvider.getUriForFile(c,"${c.packageName}.files",file))
+                file.delete()
+            }
+            store.finishDraft(doc.id,"Synthetic")
+            RecognitionWork.enqueue(c,current())
+            withTimeout(900_000){
+                var last=""
+                while(current().ocrBusy()){
+                    val state=current()
+                    val label="${state.ocrState}:${state.ocr?.done?.size}"
+                    if(label!=last){last=label;File(c.cacheDir,"dense-progress").writeText(label)}
+                    delay(200)
+                }
+            }
+            val result=checkNotNull(current().extraction)
+            check(result.pages.size==6 && result.date==null && current().ocr==null)
+            var rows=0
+            result.pages.forEach{p->
+                val i=p.page
+                val flat=p.text.replace(Regex("[\\s|:]+")," ")
+                check(flat.contains("END-ALIVA-0$i"))
+                for(k in 1..(24+i%4)){
+                    val marker=String.format(java.util.Locale.US,"Тестовый показатель %02d-%02d %.2f",i,k,i*10+k/10.0).replace('.',',')
+                    if(flat.contains("$marker "))rows++
+                }
+                check(result.tasks.any{it.sourcePage==i && it.date=="2027-01-${10+i}"})
+            }
+            check(rows==153 && store.state.value.tasks.none{it.documentId==doc.id})
+            val fresh=Store(c);fresh.load()
+            check(fresh.state.value.documents.first{it.id==doc.id}.extraction==result)
+        }finally{
+            rc.configure(oldUrl,oldCode)
+            RecognitionWork.cancel(c,current())
+            store.deleteDocument(doc)
+        }
+    }
+
     private suspend fun liveCheck(){
         val c=targetContext;val store=c.app().store;store.load()
         val credentials=File(c.cacheDir,"cloud-test-connection.json")
@@ -269,7 +396,7 @@ class MvpInstrumentation:Instrumentation(){
             store.finishDraft(draft.id,"Cloud Test")
             val imported=store.state.value.documents.first{it.id==draft.id}
             RecognitionWork.enqueue(c,imported)
-            withTimeout(130000){while(store.state.value.documents.first{it.id==imported.id}.ocrBusy())delay(250)}
+            withTimeout(540000){while(store.state.value.documents.first{it.id==imported.id}.ocrBusy())delay(250)}
             val completed=store.state.value.documents.first{it.id==imported.id}
             check(completed.ocrState.isEmpty())
             val extraction=completed.extraction ?: error("Worker did not save extraction")

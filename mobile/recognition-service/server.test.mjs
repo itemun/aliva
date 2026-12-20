@@ -47,3 +47,56 @@ test('requires every page, preserves partial results and checks evidence on its 
  assert.deepEqual(validateResult(legacyResult),legacyResult);
  const repeated=validateResult({...raw,tasks:[raw.tasks[0],raw.tasks[0]]},1);assert.equal(repeated.tasks.length,1);
 });
+
+async function pageAPI(t,recognizer,now=Date.now){
+  const accessToken='test-access-token-32-characters-long';
+  const server=createServer({accessToken,recognizer,now});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  return async(body,token=accessToken)=>{
+    const response=await fetch(`http://127.0.0.1:${server.address().port}/v1/recognize`,{
+      method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
+      body:JSON.stringify(body)
+    });
+    return [response.status,await response.json()];
+  };
+}
+test('page reattachment is authenticated, idempotent and available at capacity; ack removes the result',async t=>{
+  let calls=0,now=0;
+  const gate=Promise.withResolvers();
+  const post=await pageAPI(t,async()=>{calls++;return gate.promise},()=>now);
+  const pageId=crypto.randomUUID(),second=crypto.randomUUID();
+  const submit={pageId,action:null,images:[image]},poll={pageId,action:'status'};
+  assert.equal((await post({...submit,images:[image,image]}))[0],400);
+  assert.equal((await post(submit))[0],202);
+  assert.equal((await post({...submit,pageId:second}))[0],202);
+  assert.equal((await post({...submit,pageId:crypto.randomUUID()}))[0],429);
+  assert.equal((await post(poll))[0],202);
+  assert.equal((await post(submit))[0],202);
+  assert.equal((await post({...submit,images:['data:image/jpeg;base64,/9gA/9k=']}))[0],409);
+  gate.resolve(result);
+  assert.equal((await post(poll,'wrong'))[0],401);
+  assert.deepEqual(await post(poll),[200,result]);
+  assert.deepEqual(await post(submit),[200,result]);
+  assert.equal((await post({pageId,action:'ack'}))[0],200);
+  assert.equal((await post(submit))[0],410);
+  assert.equal(calls,2);
+  now=901000;
+  assert.equal((await post({...poll,pageId:second}))[0],404);
+});
+test('timeout, unavailable provider and bad structure are distinct and never expose upstream text',async t=>{
+  const post=await pageAPI(t,async(_,options)=>{
+    assert.equal(options.asyncPage,true);
+    if(mode===504)throw new DOMException('secret','TimeoutError');
+    if(mode===503)return recognize([image],{base:'https://test',...options},async()=>({ok:false}));
+    return {...result,pages:[]};
+  });
+  let mode;
+  for(mode of [504,503,502]){
+    const pageId=crypto.randomUUID();
+    assert.equal((await post({pageId,images:[image]}))[0],202);
+    const [status,data]=await post({pageId,action:'status'});
+    assert.equal(status,mode);
+    assert.deepEqual(data,{error:({504:'provider_timeout',503:'provider_unavailable',502:'invalid_result'})[mode]});
+  }
+});

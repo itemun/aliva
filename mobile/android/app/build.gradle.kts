@@ -11,8 +11,8 @@ android {
         applicationId = "dev.aliva.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "0.1.12"
+        versionCode = 14
+        versionName = "0.1.13"
         testInstrumentationRunner = "dev.aliva.app.MvpInstrumentation"
     }
     buildFeatures { compose = true; buildConfig = true }
@@ -20,6 +20,8 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
+    implementation("com.google.crypto.tink:tink-android:1.24.0")
+    implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")
     implementation("androidx.camera:camera-view:1.4.2")

@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
 import android.util.Base64
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
@@ -30,11 +29,18 @@ class Recognition(private val c:Context){
         }
     }
     val url get()=prefs.getString("url",null)?.takeIf{it.isNotBlank()} ?: DEFAULT_URL
-    val token get()=prefs.getString("token","")!!
+    val token get()=prefs.getString("sealedToken",null)?.let{runCatching{c.app().store.vault.openToken(it)}.getOrDefault("")} ?: prefs.getString("token","").orEmpty()
+    internal fun protectCredential(){
+        val clear=prefs.getString("token",null) ?: return
+        val vault=c.app().store.vault
+        val sealed=vault.sealToken(clear)
+        check(vault.openToken(sealed)==clear)
+        check(prefs.edit().putString("sealedToken",sealed).remove("token").commit())
+    }
     val configured get()=url.isNotBlank() && token.isNotBlank()
     fun configure(url:String,token:String){
         require(url.isBlank() || (url.startsWith("https://") && android.net.Uri.parse(url).host!=null)){"Нужен HTTPS-адрес отдельного сервера Aliva"}
-        prefs.edit().putString("url",url.trim().trimEnd('/')).putString("token",token.trim()).apply()
+        prefs.edit().putString("url",url.trim().trimEnd('/')).putString("sealedToken",c.app().store.vault.sealToken(token.trim())).remove("token").apply()
     }
     suspend fun checkConnection(url:String=this.url,token:String=this.token)=withContext(Dispatchers.IO){
         val endpoint=url.trim().trimEnd('/')
@@ -56,13 +62,13 @@ class Recognition(private val c:Context){
         error("JPEG exceeds page payload")
     }
     fun pageImage(d:Document,p:DocumentPage):String{
-        val file=c.app().store.original(d.pageDocument(p))
-        if(p.mime=="application/pdf")return ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
+        val store=c.app().store
+        if(p.mime=="application/pdf")return store.descriptor(p.filename).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
             val scale=1800f/maxOf(page.width,page.height)
             val bitmap=Bitmap.createBitmap((page.width*scale).toInt().coerceAtLeast(1),(page.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.ARGB_8888)
             try{bitmap.eraseColor(Color.WHITE);page.render(bitmap,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);encode(bitmap)}finally{bitmap.recycle()}
         }}}
-        val bitmap=decodePageBitmap(file);return try{encode(bitmap)}finally{bitmap.recycle()}
+        val bitmap=store.decodePageBitmap(p.filename);return try{encode(bitmap)}finally{bitmap.recycle()}
     }
     // Freeze the endpoint for this worker, including result acknowledgement.
     private val endpoint by lazy { url }
@@ -156,12 +162,13 @@ class Recognition(private val c:Context){
     }
 }
 
-fun decodePageBitmap(file:java.io.File):Bitmap{
-        val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true};BitmapFactory.decodeFile(file.path,bounds)
+fun Store.decodePageBitmap(name:String,limit:Int=2400):Bitmap{
+        val file=vault.original(name)
+        val bounds=BitmapFactory.Options().apply{inJustDecodeBounds=true};vault.read(file).use{BitmapFactory.decodeStream(it,null,bounds)}
         require(bounds.outWidth>0 && bounds.outHeight>0){"Не удалось прочитать изображение"}
-        var sample=1;while(maxOf(bounds.outWidth,bounds.outHeight)/sample>2400)sample*=2
-        val bitmap=BitmapFactory.decodeFile(file.path,BitmapFactory.Options().apply{inSampleSize=sample}) ?: error("Не удалось прочитать изображение")
-        val orientation=runCatching{android.media.ExifInterface(file.path).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION,1)}.getOrDefault(1)
+        var sample=1;while(maxOf(bounds.outWidth,bounds.outHeight)/sample>limit)sample*=2
+        val bitmap=vault.read(file).use{BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply{inSampleSize=sample})} ?: error("Не удалось прочитать изображение")
+        val orientation=runCatching{vault.read(file).buffered().use{android.media.ExifInterface(it).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION,1)}}.getOrDefault(1)
         val matrix=android.graphics.Matrix().apply{when(orientation){
             2->setScale(-1f,1f);3->setRotate(180f);4->setScale(1f,-1f)
             5->{setRotate(90f);postScale(-1f,1f)};6->setRotate(90f)

@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -44,21 +46,62 @@ fun reminderLabel(task:Task,allowed:Boolean,precise:Boolean):String=when{
 @Composable fun BackupPanel(onError:(String)->Unit){
     val c=LocalContext.current;val scope=rememberCoroutineScope()
     var busy by remember{mutableStateOf(false)};var note by remember{mutableStateOf("")};var pending by remember{mutableStateOf<PreparedBackup?>(null)}
-    var last by remember{mutableStateOf(c.getSharedPreferences("aliva-backup",Context.MODE_PRIVATE).getLong("lastExport",0))}
-    val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")){uri->if(uri!=null)scope.launch{
-        busy=true;try{Backups.export(c,uri);last=System.currentTimeMillis();note="Резервная копия сохранена"}catch(e:Exception){onError("Копия не завершена. ${e.message.orEmpty()}")}finally{busy=false}
-    }}
-    val restore=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->if(uri!=null)scope.launch{
-        busy=true;try{pending=Backups.prepare(c,uri)}catch(e:Exception){onError("Копия не восстановлена. ${e.message.orEmpty()}")}finally{busy=false}
-    }}
+    var last by remember{mutableStateOf(c.getSharedPreferences("aliva-backup",Context.MODE_PRIVATE).getLong("lastEncryptedExport",0))}
+    var saveUri by remember{mutableStateOf<Uri?>(null)}
+    var readUri by remember{mutableStateOf<Uri?>(null)}
+    fun prepare(uri:Uri,password:String?=null){
+        busy=true
+        scope.launch{
+            try{pending=Backups.prepare(c,uri,password);readUri=null}
+            catch(e:BackupPasswordRequired){readUri=uri}
+            catch(e:Exception){note="Копия не восстановлена. ${e.message.orEmpty()}"}
+            finally{busy=false}
+        }
+    }
+    val export=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->saveUri=uri}
+    val restore=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->if(uri!=null)prepare(uri)}
     DisposableEffect(pending){val captured=pending;onDispose{captured?.close()}}
     Panel{
         Eyebrow("Резервная копия")
-        Caption("Сохраните документы, расшифровки, обследования и задачи одним ZIP-файлом. PDF входят целиком, включая исключённые страницы. Пароль и код распознавания в копию не входят. Копия без шифрования — выбирайте своё защищённое хранилище.")
-        if(last>0)Caption("Последняя копия: ${dayText(last)}")else Caption("Резервная копия ещё не создавалась")
-        Primary(if(busy)"Обрабатываем копию…" else "Сохранить резервную копию",!busy){export.launch("aliva-${LocalDate.now()}.zip")}
-        OutlinedButton({restore.launch(arrayOf("application/zip","application/octet-stream","application/x-zip-compressed"))},Modifier.fillMaxWidth(),enabled=!busy){Text("Восстановить из копии")}
+        Caption("Копия .aliva защищена отдельным паролем. Внутри — документы, полные PDF, расшифровки, обследования и задачи. Настройки входа и код распознавания не переносятся.")
+        if(last>0)Caption("Защищённая копия от ${dayText(last)}")else Caption("Защищённой копии пока нет")
+        Primary(if(busy)"Обрабатываем копию…" else "Сохранить резервную копию",!busy){note="";export.launch("aliva-${LocalDate.now()}.aliva")}
+        OutlinedButton({note="";restore.launch(arrayOf("*/*"))},Modifier.fillMaxWidth(),enabled=!busy){Text("Восстановить из копии")}
+        Caption("Можно восстановить старую копию ZIP. Такие файлы не защищены паролем.")
         if(note.isNotBlank())Text(note)
+    }
+    val uri=saveUri ?: readUri
+    if(uri!=null){
+        val saving=saveUri!=null
+        var password by remember{mutableStateOf("")}
+        var confirm by remember{mutableStateOf("")}
+        fun cancel(){if(!busy){saveUri=null;readUri=null;note=""}}
+        AlertDialog(onDismissRequest=::cancel,
+            title={Text(if(saving)"Защитите копию" else "Откройте копию")},
+            text={Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(12.dp)){
+                Caption(if(saving)"Задайте отдельный пароль от 12 символов и сохраните его в надёжном месте. Без него восстановить копию нельзя." else "Введите пароль, который вы задали при создании копии.")
+                SecretField(password,"Пароль копии"){password=it}
+                if(saving){
+                    SecretField(confirm,"Повторите пароль"){confirm=it}
+                    if(confirm.isNotEmpty() && password!=confirm)Caption("Пароли не совпадают")
+                }
+                if(note.isNotEmpty())Text(note,color=MaterialTheme.colorScheme.error)
+            }},
+            confirmButton={TextButton({
+                val secret=password
+                note=""
+                if(saving){
+                    busy=true
+                    scope.launch{
+                        try{
+                            Backups.export(c,uri,secret);last=System.currentTimeMillis()
+                            note="Защищённая копия сохранена и проверена";saveUri=null
+                        }catch(e:Exception){note="Копия не завершена. Проверьте свободное место и доступ к файлу."}
+                        finally{busy=false}
+                    }
+                }else prepare(uri,secret)
+            },enabled=!busy && password.isNotBlank() && (!saving || password.length>=12 && password==confirm)){Text(if(busy)"Проверяем…" else if(saving)"Сохранить" else "Открыть")}},
+            dismissButton={TextButton(::cancel,enabled=!busy){Text("Отмена")}})
     }
     pending?.let{backup->
         val counts=Backups.counts(c.app().store.state.value,backup.library)

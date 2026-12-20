@@ -33,7 +33,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.*
-import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.*
 import java.io.File
@@ -47,27 +46,61 @@ fun isoMillis(value:String):Long?=runCatching{LocalDate.parse(value).atTime(10,0
 fun validDate(value:String)=value.isBlank() || runCatching{LocalDate.parse(value)}.isSuccess
 
 // Retained only across configuration changes. A fresh process always requires the password.
-class AlivaSession:ViewModel(){var unlocked by mutableStateOf(false)}
+class AlivaSession:ViewModel(){
+    var unlocked by mutableStateOf(false)
+    var backgroundAt:Long?=null
+    fun resume(now:Long,minutes:Int){
+        backgroundAt?.let{if(now-it>=minutes*60_000L)unlocked=false}
+        backgroundAt=null
+    }
+}
 private val taskSaver=Saver<Task?,String>(
     save={task->task?.let{json.encodeToString(it)}},restore={json.decodeFromString<Task>(it)}
 )
-class MainActivity:ComponentActivity(){
+class MainActivity:androidx.fragment.app.FragmentActivity(){
+    private val session by lazy{ViewModelProvider(this)[AlivaSession::class.java]}
+    override fun onStop(){
+        if(!isChangingConfigurations && session.unlocked)session.backgroundAt=SystemClock.elapsedRealtime()
+        super.onStop()
+    }
+    override fun onStart(){
+        session.resume(SystemClock.elapsedRealtime(),LocalAccount(this).timeout)
+        super.onStart()
+    }
     private var requestedTask by mutableStateOf<String?>(null)
-    override fun onCreate(savedInstanceState:Bundle?){super.onCreate(savedInstanceState);requestedTask=intent.getStringExtra("taskId");setContent{AlivaTheme{AlivaRoot(BuildConfig.DEBUG && intent.getBooleanExtra("demo",false),intent.getStringExtra("screen") ?: "home",requestedTask)}}}
-    override fun onResume(){super.onResume();val store=app().store;if(store.ready.value)store.state.value.tasks.forEach{Reminders.schedule(this,it)}}
+    override fun onCreate(savedInstanceState:Bundle?){
+        super.onCreate(savedInstanceState)
+        if(Build.VERSION.SDK_INT>=33)setRecentsScreenshotEnabled(false)
+        else window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        requestedTask=intent.getStringExtra("taskId")
+        setContent{AlivaTheme{AlivaRoot(requestedTask=requestedTask)}}
+    }
+    override fun onResume(){
+        super.onResume()
+        if(app().store.ready.value)app().scope.launch{Reminders.refresh(applicationContext)}
+    }
     override fun onNewIntent(intent:Intent){super.onNewIntent(intent);requestedTask=intent.getStringExtra("taskId")}
 }
 
 @Composable fun AlivaRoot(demo:Boolean=false,initial:String="home",requestedTask:String?=null){
     val c=LocalContext.current; val store=c.app().store;val account=remember{LocalAccount(c)}
     val session=remember{ViewModelProvider(c as ComponentActivity)[AlivaSession::class.java]}
+    val holder=rememberSaveableStateHolder()
     val ready by store.ready.collectAsStateWithLifecycle();val failure by store.failure.collectAsStateWithLifecycle()
     Surface(Modifier.fillMaxSize(),color=Cream){
         when{
-            failure!=null->Column(Modifier.padding(28.dp).safeDrawingPadding()){Text(failure!!);Text("Переустановка удалит локальные данные. Сначала сохраните копию файлов.")}
-            !ready->Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){CircularProgressIndicator()}
-            !demo && !session.unlocked->AccountScreen(account){session.unlocked=true}
-            else->AppScreen(demo,initial,requestedTask){session.unlocked=false}
+            failure!=null->Column(Modifier.padding(28.dp).safeDrawingPadding(),verticalArrangement=Arrangement.spacedBy(14.dp)){
+                Text(failure!!)
+                Text("Не удаляйте Aliva и не очищайте данные приложения. Если ошибка повторится, сохраните прежнюю резервную копию и обратитесь за помощью.")
+                Primary("Повторить"){c.app().openArchive()}
+            }
+            !ready->Column(Modifier.fillMaxSize().padding(32.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center){
+                CircularProgressIndicator();Spacer(Modifier.height(20.dp))
+                Text("Открываем защищённый архив")
+                Caption("При первом запуске Aliva зашифрует и проверит данные. Это может занять несколько минут.")
+            }
+            !session.unlocked->AccountScreen(account){session.unlocked=true}
+            else->holder.SaveableStateProvider("archive"){AppScreen(demo,initial,requestedTask){session.unlocked=false}}
         }
     }
 }
@@ -81,9 +114,25 @@ class MainActivity:ComponentActivity(){
 @Composable fun Field(value:String,label:String,multi:Boolean=false,onChange:(String)->Unit){OutlinedTextField(value,onChange,label={Text(label)},modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp),singleLine=!multi,minLines=if(multi)3 else 1)}
 
 @Composable fun AccountScreen(account:LocalAccount,onUnlock:()->Unit){
-    var name by rememberSaveable{mutableStateOf(account.username)};var password by rememberSaveable{mutableStateOf("")};var error by remember{mutableStateOf("")};var busy by remember{mutableStateOf(false)};val scope=rememberCoroutineScope()
+    var name by rememberSaveable{mutableStateOf(account.username)};var password by remember{mutableStateOf("")};var error by remember{mutableStateOf("")};var busy by remember{mutableStateOf(false)};val scope=rememberCoroutineScope()
     Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().verticalScroll(rememberScrollState()).padding(26.dp),verticalArrangement=Arrangement.spacedBy(24.dp)){
         Brand();Spacer(Modifier.height(30.dp));Heading(if(account.exists)"С возвращением" else "Ваше пространство","Документы, планы и следующий шаг — рядом.")
+        var usePin by remember{mutableStateOf(account.hasPin)}
+        if(account.exists && account.biometric)BiometricButton(onUnlock)
+        if(usePin){
+            var pin by remember{mutableStateOf("")}
+            SecretField(pin,"PIN · 6 цифр",true){pin=it}
+            Primary("Войти",pin.length==6 && !busy){scope.launch{
+                busy=true
+                try{
+                    if(withContext(Dispatchers.IO){account.verifyPin(pin)})onUnlock()
+                    else error=if(account.waitSeconds>0)"Повторите через ${account.waitSeconds} с или войдите по паролю" else "Неверный PIN"
+                }catch(e:Exception){error="Войдите по паролю профиля"}finally{pin="";busy=false}
+            }}
+            if(error.isNotBlank())Text(error,color=MaterialTheme.colorScheme.error)
+            TextButton({usePin=false;error=""},enabled=!busy){Text("Войти по паролю")}
+            return@Column
+        }
         Field(name,"Логин"){name=it}
         OutlinedTextField(password,{password=it},label={Text("Пароль · минимум 8 символов")},visualTransformation=PasswordVisualTransformation(),singleLine=true,modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp))
         if(error.isNotBlank())Text(error,color=MaterialTheme.colorScheme.error)
@@ -91,7 +140,8 @@ class MainActivity:ComponentActivity(){
             busy=true
             try{val ok=withContext(Dispatchers.IO){if(account.exists)account.verify(name,password)else{account.create(name,password);true}};if(ok){password="";onUnlock()}else error="Логин или пароль не совпадают"}catch(e:Exception){error="Не удалось открыть профиль"}finally{busy=false}
         }}
-        Caption("Данные остаются на этом телефоне. Пароль закрывает вход в приложение; отдельного шифрования архива пока нет.")
+        if(account.hasPin)TextButton({usePin=true;password="";error=""},enabled=!busy){Text("Войти по PIN")}
+        Caption("Архив зашифрован на этом телефоне. Пароль открывает приложение. Для переноса понадобится резервная копия.")
         Caption("Восстановление пароля и синхронизация пока не подключены. При удалении приложения локальные данные удалятся.")
     }
 }
@@ -714,7 +764,7 @@ class MainActivity:ComponentActivity(){
     val c=LocalContext.current;val recognition=remember{Recognition(c)};var url by remember{mutableStateOf(recognition.url)};var token by remember{mutableStateOf(recognition.token)};var saved by remember{mutableStateOf(false)}
     val scope=rememberCoroutineScope();var checking by remember{mutableStateOf(false)};var connection by remember{mutableStateOf("")}
     BackLink(onBack);Heading("Ваше пространство")
-    Panel{Eyebrow("Хранение");Text("На этом телефоне",style=MaterialTheme.typography.titleMedium);Caption("Без синхронизации и отдельного шифрования архива. При удалении приложения данные удаляются. Оригиналы можно открыть и сохранить через меню просмотра.")}
+    SecurityPanel(onLock)
     BackupPanel(onError)
     Eyebrow("Распознавание");Caption("Подключение отдельного сервера Aliva. Ключ нейросети хранится на сервере и не входит в приложение.")
     Field(url,"HTTPS-адрес сервера"){url=it;saved=false;connection=""}
@@ -751,13 +801,13 @@ class MainActivity:ComponentActivity(){
     })
     OutlinedButton({c.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,c.packageName))},Modifier.fillMaxWidth()){Text("Уведомления")}
     if(Build.VERSION.SDK_INT>=31)OutlinedButton({try{c.startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:${c.packageName}")))}catch(e:Exception){onError("Откройте разрешение на напоминания в настройках Android")}},Modifier.fillMaxWidth()){Text("Точные напоминания")}
-    TextButton(onLock){Text("Заблокировать приложение")}
+
     Caption("Aliva ${BuildConfig.VERSION_NAME} · личный MVP")
 }
 
 fun openOriginal(c:Context,d:Document,demo:Boolean,onError:(String)->Unit){
     if(demo){onError("Это пример документа для демонстрации дизайна");return}
-    try{val uri=FileProvider.getUriForFile(c,"${c.packageName}.files",c.app().store.original(d));c.startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW).setDataAndType(uri,d.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),"Открыть оригинал"))}catch(e:Exception){onError("На телефоне нет приложения для просмотра этого формата")}
+    try{val uri=OriginalProvider.share(c,d);c.startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW).setDataAndType(uri,d.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),"Открыть оригинал"))}catch(e:Exception){onError("На телефоне нет приложения для просмотра этого формата")}
 }
 fun demoLibrary():Library {
     val e=Extraction(title="Консультация терапевта",date="2026-12-04",category="Заключение",summary="В документе рекомендован повторный приём через две недели. Возьмите с собой результаты предыдущих обследований.",text="Демонстрационные данные. Рекомендовано: повторный приём через 2 недели, с результатами предыдущих обследований.",tasks=listOf(SuggestedTask("Записаться на повторный приём","2026-12-18","Повторный приём через 2 недели")))

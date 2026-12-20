@@ -11,12 +11,25 @@ import java.io.File
 
 /** Local regression suite by default. Explicit cloud=true uses a synthetic fixture only. */
 class MvpInstrumentation:Instrumentation(){
+    private val secret="synthetic-backup-2026"
+    private var expected:String?=null
+    private var transfer=false
     private var dense=false
     private var sparse=false
     private var cloud=false
-    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);sparse=arguments?.getString("sparse")=="true";dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
+    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);transfer=arguments?.getString("transfer")=="true";expected=arguments?.getString("migration");sparse=arguments?.getString("sparse")=="true";dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
     override fun onStart(){
         val result=Bundle()
+        if(transfer){
+            try{runBlocking{transferCheck()};result.putString("stream","PASS: restored synthetic 500/50/50 on another device with a new vault key\\n");finish(Activity.RESULT_OK,result)}
+            catch(t:Throwable){result.putString("stream","FAIL transfer: ${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
+            return
+        }
+        expected?.let{digest->
+            try{runBlocking{verifyUpgrade(digest)};result.putString("stream","PASS: 0.1.12 upgrade, exact library hash, 500 documents, 50 tasks, 50 groups, all originals, repeated open\n");finish(Activity.RESULT_OK,result)}
+            catch(t:Throwable){result.putString("stream","FAIL upgrade: ${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
+            return
+        }
         if(cloud && dense){
             try{runBlocking{denseCheck()};result.putString("stream","PASS: 6 dense pages, 153 rows, 6 tasks on correct pages, saved locally\n");finish(Activity.RESULT_OK,result)}
             catch(t:Throwable){result.putString("stream","FAIL dense: ${t.javaClass.simpleName} at ${t.stackTrace.firstOrNull()}\n");finish(Activity.RESULT_CANCELED,result)}
@@ -29,11 +42,14 @@ class MvpInstrumentation:Instrumentation(){
         }
         try{runBlocking{
             val c=targetContext;val store=c.app().store;store.load();check(store.ready.value)
+            migrationCheck()
             val file=File(c.cacheDir,"camera/test-document.jpg").apply{parentFile!!.mkdirs()}
             val bitmap=Bitmap.createBitmap(20,20,Bitmap.Config.ARGB_8888)
             file.outputStream().use{bitmap.compress(Bitmap.CompressFormat.JPEG,90,it)};bitmap.recycle()
             val uri=FileProvider.getUriForFile(c,"${c.packageName}.files",file)
-            val first=store.import(uri,"Test");val original=store.original(first).readBytes()
+            val first=store.import(uri,"Test");val original=store.vault.read(store.original(first)).use{it.readBytes()}
+            check(original.contentEquals(file.readBytes()) && !store.original(first).readBytes().contentEquals(original))
+            check(c.contentResolver.openInputStream(OriginalProvider.share(c,first))!!.use{it.readBytes()}.contentEquals(original))
             check(store.import(uri,"Test").id==first.id){"duplicate must not create another document"}
             check(first.pages.isEmpty() && store.pageCount(first)==1){"legacy photos must show one page without migration"}
             check(store.pageCount(Document(name="Empty draft",filename="",mime="image/jpeg",hash="",draft=true))==0)
@@ -70,7 +86,7 @@ class MvpInstrumentation:Instrumentation(){
             store.deleteDocument(pageDraft)
             check(!draftFile.exists()){"explicit discard must remove the draft's private files"}
             check(!store.discardEmptyDraft(first.id)){"saved documents must not be removed"}
-            check(store.original(first).readBytes().contentEquals(original))
+            check(store.vault.read(store.original(first)).use{it.readBytes()}.contentEquals(original))
             check(listOf(1,2,5,11,21,22).map(::pageCountLabel)==listOf("1 страница","2 страницы","5 страниц","11 страниц","21 страница","22 страницы"))
             val timezone=java.time.ZoneId.of("Europe/Moscow")
             val selectedDay=java.time.LocalDate.of(2026,12,7)
@@ -108,7 +124,7 @@ class MvpInstrumentation:Instrumentation(){
                 localRecognition.configure(savedUrl,"")
                 check(runCatching{localRecognition.recognizePage(first,store.pages(first).first(),java.util.UUID.randomUUID().toString())}.isFailure){"recognition must require separate configuration"}
             }finally{localRecognition.configure(savedUrl,savedToken)}
-            check(store.original(first).readBytes().contentEquals(original)){"recognition failure must preserve original"}
+            check(store.vault.read(store.original(first)).use{it.readBytes()}.contentEquals(original)){"recognition failure must preserve original"}
             val extraction=Extraction(title="Test report",date="2026-12-04",text="Repeat appointment",tasks=listOf(SuggestedTask("Repeat appointment",evidence="Repeat appointment")))
             store.saveExtraction(first.id,extraction)
             check(store.state.value.tasks.none{it.documentId==first.id}){"extraction must not silently add tasks"}
@@ -135,7 +151,7 @@ class MvpInstrumentation:Instrumentation(){
             check(duplicate.id==added.id && duplicate.title==renamed.title)
             check(store.state.value.taskForSuggestion(first.id,suggestion)?.id==added.id)
             val extra=first.copy(id="extra-document",filename="extra-test.jpg",hash="extra-hash",person="Test")
-            store.original(extra).writeBytes(original);store.change{it.copy(documents=it.documents+extra)}
+            store.vault.write(store.original(extra)){it.write(original)};store.change{it.copy(documents=it.documents+extra)}
             store.saveGroup(null,"Test examination","Test","2026-12-04",setOf(first.id,extra.id))
             val group=store.state.value.documents.first{it.id==first.id}.groupId!!
             val grouped=Store(c);grouped.load();check(grouped.state.value.documents.count{it.groupId==group}==2)
@@ -146,7 +162,7 @@ class MvpInstrumentation:Instrumentation(){
             check(detached.documentId==null && detached.suggestionId==null)
             store.deleteTask(detached)
             store.ungroup(first.id)
-            check(store.state.value.groups.any{it.id==group} && store.original(first).readBytes().contentEquals(original))
+            check(store.state.value.groups.any{it.id==group} && store.vault.read(store.original(first)).use{it.readBytes()}.contentEquals(original))
             store.deleteDocument(extra)
             check(store.state.value.groups.none{it.id==group} && store.original(first).exists())
             val task=Task(title="Repeat appointment",person="Test",documentId=first.id,evidence="Repeat appointment")
@@ -178,7 +194,7 @@ class MvpInstrumentation:Instrumentation(){
             check(runCatching{store.addPages(draft.id,photoUri())}.isFailure){"duplicate input must not create another page"}
             val fresh=Store(c);fresh.load();check(fresh.state.value.documents.first{it.id==draft.id}.pages.size==2)
             val secondId=doc().pages[1].id;store.movePage(draft.id,secondId,-1);check(doc().pages[0].id==secondId)
-            val oldFile=File(c.filesDir,"documents/${doc().pages[0].filename}")
+            val oldFile=store.vault.original(doc().pages[0].filename)
             photoBytes(android.graphics.Color.GREEN);store.addPages(draft.id,photoUri(),secondId);check(!oldFile.exists())
             check(Recognition(c).pageImage(doc(),doc().pages[0]).startsWith("data:image/jpeg;base64,"))
             val pdfFile=File(c.cacheDir,"camera/two-pages.pdf")
@@ -192,7 +208,7 @@ class MvpInstrumentation:Instrumentation(){
             store.deleteDocument(legacyPdf)
             store.addPages(draft.id,FileProvider.getUriForFile(c,"${c.packageName}.files",pdfFile))
             check(doc().pages.size==4 && store.pageCount(doc())==4 && doc().pages[2].pdfIndex==0 && doc().pages[3].pdfIndex==1)
-            val pdfSource=File(c.filesDir,"documents/${doc().pages[2].filename}")
+            val pdfSource=store.vault.original(doc().pages[2].filename)
             check(doc().pages[2].sharesPdf(doc().pages))
             store.removePage(draft.id,doc().pages[2].id);check(pdfSource.exists())
             check(doc().pages.none{it.sharesPdf(doc().pages)})
@@ -230,8 +246,24 @@ class MvpInstrumentation:Instrumentation(){
             store.correctText(doc().id,doc().revision,doc().pages[1].id,"[неразборчиво]","Backup correction")
             val backupFile=File(c.cacheDir,"camera/test-backup.zip")
             val backupUri=FileProvider.getUriForFile(c,"${c.packageName}.files",backupFile)
-            Backups.export(c,backupUri)
-            val prepared=Backups.prepare(c,backupUri)
+            Backups.export(c,backupUri,secret)
+            val intact=backupFile.readBytes()
+            check(!intact.decodeToString().contains("library.json"))
+            check(runCatching{Backups.prepare(c,backupUri)}.exceptionOrNull() is BackupPasswordRequired)
+            check(runCatching{Backups.prepare(c,backupUri,"invalid-password")}.isFailure)
+            val unchanged=store.state.value
+            backupFile.writeBytes(intact.dropLast(1).toByteArray())
+            check(runCatching{Backups.prepare(c,backupUri,secret)}.isFailure)
+            backupFile.writeBytes(intact.copyOf().apply{this[60]=(this[60].toInt() xor 1).toByte()})
+            check(runCatching{Backups.prepare(c,backupUri,secret)}.isFailure)
+            check(store.state.value==unchanged)
+            backupFile.writeBytes(intact)
+            val prepared=Backups.prepare(c,backupUri,secret)
+            val old=File(c.cacheDir,"camera/old.zip")
+            backupFile.inputStream().use{raw->backupInput(raw,secret).use{input->old.outputStream().use{input.copyTo(it)}}}
+            val oldBackup=Backups.prepare(c,FileProvider.getUriForFile(c,"${c.packageName}.files",old))
+            check(oldBackup.library==prepared.library)
+            oldBackup.close()
             val before=store.state.value
             val savedPages=doc().pages.map{it.id to it.pdfIndex}
             check(Backups.counts(before,prepared.library).documents==0)
@@ -239,20 +271,20 @@ class MvpInstrumentation:Instrumentation(){
             java.util.zip.ZipOutputStream(malicious.outputStream()).use{z->z.putNextEntry(java.util.zip.ZipEntry("../library.json"));z.write("{}".toByteArray());z.closeEntry()}
             check(runCatching{Backups.prepare(c,FileProvider.getUriForFile(c,"${c.packageName}.files",malicious))}.isFailure)
             val broken=File(c.cacheDir,"camera/broken-backup.zip")
-            java.util.zip.ZipInputStream(backupFile.inputStream()).use{input->java.util.zip.ZipOutputStream(broken.outputStream()).use{out->while(true){val entry=input.nextEntry ?: break;out.putNextEntry(java.util.zip.ZipEntry(entry.name));if(entry.name=="library.json")out.write("{}".toByteArray())else input.copyTo(out);out.closeEntry()}}}
+            java.util.zip.ZipInputStream(old.inputStream()).use{input->java.util.zip.ZipOutputStream(broken.outputStream()).use{out->while(true){val entry=input.nextEntry ?: break;out.putNextEntry(java.util.zip.ZipEntry(entry.name));if(entry.name=="library.json")out.write("{}".toByteArray())else input.copyTo(out);out.closeEntry()}}}
             check(runCatching{Backups.prepare(c,FileProvider.getUriForFile(c,"${c.packageName}.files",broken))}.isFailure)
             check(store.state.value==before){"invalid archives must leave the library intact"}
             store.deleteDocument(doc());store.deleteDocument(resultDoc);store.deleteTask(linked)
             val restored=Backups.restore(c,prepared)
             check(restored.documents==2 && restored.tasks==1 && restored.groups==1)
             check(doc().transcript().first{it.number==2}.text=="Backup correction" && doc().extraction!!.pages[1].text=="[неразборчиво]")
-            check(doc().pages.map{it.id to it.pdfIndex}==savedPages && doc().pages.all{File(c.filesDir,"documents/${it.filename}").exists()})
+            check(doc().pages.map{it.id to it.pdfIndex}==savedPages && doc().pages.all{store.vault.original(it.filename).exists()})
             check(store.state.value.documents.first{it.id==resultDoc.id}.resultForTaskId==linked.id)
             check(store.state.value.tasks.first{it.id==linked.id}.done)
             store.confirm(draft.id,"Newer title","2025-01-03","Test","УЗИ",emptyList())
             val again=Backups.restore(c,prepared)
             check(again.documents==0 && again.tasks==0 && doc().name=="Newer title"){"restore must be additive and idempotent"}
-            prepared.close();backupFile.delete();broken.delete();malicious.delete()
+            prepared.close();backupFile.delete();broken.delete();malicious.delete();old.delete()
             store.deleteDocument(store.state.value.documents.first{it.id==resultDoc.id})
             resumeCheck()
             largeCheck()
@@ -269,15 +301,33 @@ class MvpInstrumentation:Instrumentation(){
                 store.beginOcr(draft.id,java.util.UUID.randomUUID().toString());RecognitionWork.recover(c)
                 check(doc().ocrState=="failed"){"orphaned queue state must recover"}
             }finally{RecognitionWork.cancel(c,doc());rc.configure(previousAddress,previousCode)}
-            val files=doc().pages.map{File(c.filesDir,"documents/${it.filename}")}
+            val files=doc().pages.map{store.vault.original(it.filename)}
             store.deleteDocument(doc());check(files.none{it.exists()});check(store.state.value.tasks.first{it.id==linked.id}.documentId==null);store.deleteTask(linked)
             val empty=store.createDraft();check(runCatching{store.finishDraft(empty.id,"Test")}.isFailure);store.deleteDocument(empty)
             photo.delete();pdfFile.delete()
             val account=LocalAccount(c)
             if(!account.exists)account.create("test-user","test-password-123")
             check(account.verify("test-user","test-password-123"));check(!account.verify("test-user","wrong-password"))
+            check(runCatching{account.setPin("wrong-password","123456")}.isFailure)
+            account.setPin("test-password-123","352701")
+            check(LocalAccount(c).verifyPin("352701"))
+            repeat(5){check(!account.verifyPin("404040"))}
+            check(!LocalAccount(c).verifyPin("352701") && account.waitSeconds>0)
+            account.setPin("test-password-123",null)
+            check(!account.hasPin && !account.verifyPin("352701"))
+            for(n in listOf(1,5,15)){
+                account.setTimeout(n)
+                val session=AlivaSession()
+                session.unlocked=true;session.backgroundAt=42
+                session.resume(41+n*60000L,LocalAccount(c).timeout)
+                check(session.unlocked)
+                session.backgroundAt=42
+                session.resume(42+n*60000L,LocalAccount(c).timeout)
+                check(!session.unlocked)
+            }
+            account.setTimeout(1)
             check(!validDate("2026-02-30"));check(validDate("2026-12-04"));check(isoMillis("not a date")==null)
-            result.putString("stream","PASS: 0.1.12 corrections, filtering, repeat calendar, multiple alerts, advance alarm, recommendation reminders, result flows; 0.1.11 dates, ownership safeguards, duplicate import, month, settings; 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
+            result.putString("stream","PASS: 0.1.13 migration, faults, low space, tamper, PIN, timeout, backup passwords, legacy ZIP, encrypted originals; 0.1.12 corrections, filtering, repeat calendar, multiple alerts, advance alarm, recommendation reminders, result flows; 0.1.11 dates, ownership safeguards, duplicate import, month, settings; 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
     private suspend fun release112Checks(store:Store,first:Document){
@@ -509,12 +559,105 @@ class MvpInstrumentation:Instrumentation(){
         }
     }
 
+    private suspend fun verifyUpgrade(digest:String){
+        val c=targetContext
+        check(digest.matches(Regex("[a-f0-9]{64}")))
+        repeat(2){
+            val store=Store(c);store.load()
+            check(store.ready.value)
+            val lib=store.state.value
+            check(sha256(store.vault.read(store.vault.index))==digest)
+            check(lib.documents.size==500 && lib.tasks.size==50 && lib.groups.size==50)
+            check(lib.documents.map{it.person}.distinct().size==5)
+            check(lib.tasks.all{t->lib.documents.any{it.id==t.documentId && it.person==t.person}})
+            check(lib.documents.all{d->lib.groups.any{it.id==d.groupId && it.person==d.person}})
+            check(lib.documents.any{it.draft} && lib.documents.any{it.resultForTaskId!=null})
+            check(lib.documents.any{it.corrections.isNotEmpty()} && lib.tasks.any{it.remind && it.repeatUnit==RepeatUnit.MONTH})
+            check(lib.tasks.any{it.done} && lib.tasks.any{it.due==null})
+            for(d in lib.documents.distinctBy{it.filename}){
+                check(sha256(store.vault.read(store.original(d)))==d.hash)
+                check(Recognition(c).pageImage(d,store.pages(d).first()).startsWith("data:image/jpeg;base64,"))
+            }
+            check(!File(c.filesDir,"aliva-library.json").exists() && !File(c.filesDir,"documents").exists())
+            check(!store.vault.index.readBytes().decodeToString().contains("Needle"))
+        }
+        val store=c.app().store
+        store.load()
+        check(android.os.Build.FINGERPRINT.contains("emulator") || android.os.Build.MODEL.contains("sdk_gphone"))
+        check(store.state.value.documents.all{it.id.startsWith("doc") && it.filename.startsWith("report-")})
+        val file=File(c.filesDir,"transfer/synthetic.aliva").apply{parentFile!!.mkdirs()}
+        Backups.export(c,FileProvider.getUriForFile(c,"${c.packageName}.files",file),secret)
+    }
+
+    private suspend fun transferCheck(){
+        check(android.os.Build.FINGERPRINT.contains("emulator") || android.os.Build.MODEL.contains("sdk_gphone"))
+        val c=targetContext
+        val store=c.app().store
+        store.load()
+        val file=File(c.filesDir,"transfer/synthetic.aliva")
+        val prepared=Backups.prepare(c,FileProvider.getUriForFile(c,"${c.packageName}.files",file),secret)
+        try{
+            check(prepared.library.documents.size==500 && prepared.library.documents.all{it.id.startsWith("doc")})
+            val counts=Backups.restore(c,prepared)
+            check(counts==RestoreCounts(500,50,50))
+            val reopened=Store(c);reopened.load()
+            val lib=reopened.state.value
+            val docs=lib.documents.filter{it.id in prepared.library.documents.map{d->d.id}}
+            check(docs.size==500 && docs.any{it.corrections.isNotEmpty()} && docs.any{it.draft})
+            check(lib.tasks.any{it.id=="t4" && it.remind && it.repeatUnit==RepeatUnit.MONTH})
+            check(docs.any{it.resultForTaskId=="t1"})
+            for(d in docs.distinctBy{it.filename})check(sha256(reopened.vault.read(reopened.original(d)))==d.hash)
+        }finally{prepared.close();file.delete()}
+    }
+
+    private fun migrationCheck(){
+        val root=File(targetContext.cacheDir,"migration-fixtures")
+        val src=ByteArray(310000){(it%251).toByte()}
+        val pages=listOf("first.jpg","second.jpg").map{DocumentPage(filename=it,mime="image/jpeg",hash=sha256(src.inputStream()))}
+        val legacy=Library(
+            documents=listOf(Document(name="Confidential",filename=pages.first().filename,mime="image/jpeg",hash=pages.first().hash,
+                pages=pages,groupId="exam",id="doc",extraction=Extraction(text="confidential synthetic transcript"))),
+            tasks=listOf(Task(title="Synthetic task",documentId="doc",due=1990000000000L,remind=true,repeatUnit=RepeatUnit.MONTH,leads=listOf(0,30)),Task(title="Undated")),
+            groups=listOf(ExamGroup(id="exam",name="Example")))
+        val bytes=json.encodeToString(Library.serializer(),legacy).toByteArray()
+        try{
+            for(point in listOf("space","original","verified","published","cleanup","missing","malformed","tamper")){
+                val dir=File(root,point);dir.deleteRecursively()
+                val docs=File(dir,"documents");check(docs.mkdirs())
+                val index=File(dir,"aliva-library.json");index.writeBytes(bytes)
+                pages.forEach{File(docs,it.filename).writeBytes(src)}
+                if(point=="missing")File(docs,"first.jpg").delete()
+                if(point=="malformed")index.writeText("broken")
+                val vault=Vault(dir)
+                check(runCatching{vault.open(if(point=="space")1 else Long.MAX_VALUE){phase->
+                    if(point==phase)error("interrupt")
+                    if(point=="tamper" && phase=="published")vault.original("first.jpg").appendBytes(byteArrayOf(42))
+                }}.isFailure)
+                check(index.exists())
+                if(point!="cleanup")check(File(docs,"second.jpg").exists())
+                if(point=="tamper"){check(Vault(dir).runCatching{open()}.isFailure);continue}
+                if(point=="missing")File(docs,"first.jpg").writeBytes(src)
+                if(point=="malformed")index.writeBytes(bytes)
+                val reopened=Vault(dir)
+                check(reopened.open()==legacy && Vault(dir).open()==legacy)
+                check(!docs.exists() && !index.exists())
+                check(reopened.read(reopened.index).use{it.readBytes()}.contentEquals(bytes))
+                for(page in pages)check(sha256(reopened.read(reopened.original(page.filename)))==page.hash)
+                val wrap=File(dir,"vault-v1/key.wrap")
+                val encrypted=reopened.index.readBytes()
+                wrap.delete()
+                check(runCatching{Vault(dir).open()}.isFailure && !wrap.exists())
+                check(reopened.index.readBytes().contentEquals(encrypted))
+            }
+        }finally{root.deleteRecursively()}
+    }
+
     private suspend fun largeCheck(){
         val c=targetContext
         val store=c.app().store
         // The source and destination stand in for user-selected external files.
         // Android may evict cacheDir during the 100 MiB copy on small test devices.
-        val fixtureDir=File(c.filesDir,"documents").apply{mkdirs()}
+        val fixtureDir=File(c.filesDir,"transfer").apply{mkdirs()}
         val file=File.createTempFile("boundary-", ".pdf",fixtureDir)
         val backup=File.createTempFile("boundary-", ".zip",fixtureDir)
         fun uri(f:File)=FileProvider.getUriForFile(c,"${c.packageName}.files",f)
@@ -523,7 +666,7 @@ class MvpInstrumentation:Instrumentation(){
         try{
             boundaryPdf(file)
             store.addPages(draft.id,uri(file))
-            check(doc().pages.size==13 && store.original(doc()).length()==MAX_ORIGINAL_BYTES)
+            check(doc().pages.size==13 && store.vault.channel(store.original(doc())).use{it.size()}==MAX_ORIGINAL_BYTES)
             check(Recognition(c).pageImage(doc(),doc().pages.last()).startsWith("data:image/jpeg;base64,"))
             java.io.RandomAccessFile(file,"rw").use{it.setLength(MAX_ORIGINAL_BYTES+1)}
             check(runCatching{store.addPages(draft.id,uri(file))}.exceptionOrNull()?.message?.contains("100 МБ")==true)
@@ -558,12 +701,12 @@ class MvpInstrumentation:Instrumentation(){
             check(groups.map{it.size}==listOf(6,6,1))
             for(group in groups)runBatch("all",group)
             check(submitted.sorted()==(1..13).toList() && doc().extraction!!.pages.size==13)
-            Backups.export(c,uri(backup))
-            val prepared=Backups.prepare(c,uri(backup))
+            Backups.export(c,uri(backup),secret)
+            val prepared=Backups.prepare(c,uri(backup),secret)
             try{
                 store.deleteDocument(doc())
                 check(Backups.restore(c,prepared).documents==1)
-                check(doc().pages.size==13 && store.original(doc()).length()==MAX_ORIGINAL_BYTES)
+                check(doc().pages.size==13 && store.vault.channel(store.original(doc())).use{it.size()}==MAX_ORIGINAL_BYTES)
                 check(doc().extraction!!.tasks.last().sourcePage==13)
             }finally{prepared.close()}
         }finally{
@@ -590,8 +733,9 @@ class MvpInstrumentation:Instrumentation(){
             rc.configure(Recognition.DEFAULT_URL,config.getString("token"))
             rc.checkConnection()
             for(i in 1..6){
-                val file=File(c.cacheDir,"camera/doc-0$i.jpg")
-                store.addPages(doc.id,FileProvider.getUriForFile(c,"${c.packageName}.files",file))
+                val file=File(c.filesDir,"transfer/doc-0$i.jpg")
+                // The cross-device fixture can contain these same six synthetic scans.
+                store.addPages(doc.id,FileProvider.getUriForFile(c,"${c.packageName}.files",file),approvedDuplicate=sha256(file.inputStream()))
                 file.delete()
             }
             store.finishDraft(doc.id,"Synthetic")

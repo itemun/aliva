@@ -4,7 +4,6 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.util.AtomicFile
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -64,13 +63,25 @@ const val MAX_ORIGINAL_BYTES=100L*1024*1024
 
 class Store(val context:Context) {
     private val lock=Mutex()
-    private val file=AtomicFile(File(context.filesDir,"aliva-library.json"))
+    internal val vault=Vault(context)
     val state=MutableStateFlow(Library())
     val ready=MutableStateFlow(false)
     val failure=MutableStateFlow<String?>(null)
     suspend fun load()=withContext(Dispatchers.IO) { lock.withLock {
-        try { state.value=if(file.baseFile.exists()) json.decodeFromString<Library>(file.openRead().bufferedReader().use{it.readText()}) else Library(); ready.value=true }
-        catch(e:Exception){ failure.value="Не удалось открыть библиотеку. Данные не перезаписаны." }
+        if(ready.value)return@withLock
+        failure.value=null
+        try {
+            state.value=vault.open()
+            if(this@Store===context.app().store)Recognition(context).protectCredential()
+            ready.value=true
+        } catch(e:Exception){
+            ready.value=false
+            failure.value=when(e){
+                is NeedSpace->"Для защиты архива нужно больше свободного места. Освободите место для второй копии и повторите."
+                is MissingSource->"Не найден индекс или один из оригиналов. Архив не заменён пустым."
+                else->"Не удалось открыть защищённый архив. Проверьте свободное место и разблокировку телефона."
+            }
+        }
     } }
     suspend fun change(block:(Library)->Library)=withContext(Dispatchers.IO) { lock.withLock {
         check(ready.value){"Библиотека ещё не открыта"}
@@ -78,18 +89,17 @@ class Store(val context:Context) {
         val next=changed.copy(documents=changed.documents.map{d->
             if(d.resultForTaskId!=null && changed.tasks.none{it.id==d.resultForTaskId && it.person==d.person && it.documentId!=d.id})d.copy(resultForTaskId=null)else d
         }).cleanGroups()
-        val stream=file.startWrite()
-        try { stream.write(json.encodeToString(next).toByteArray()); file.finishWrite(stream); state.value=next }
-        catch(e:Exception){file.failWrite(stream);throw e}
+        vault.save(json.encodeToString(next).toByteArray())
+        state.value=next
     } }
     suspend fun <T> snapshot(block:(Library)->T):T=withContext(Dispatchers.IO){lock.withLock{check(ready.value);block(state.value)}}
-    fun original(d:Document)=File(context.filesDir,"documents/${d.filename}")
+    fun original(d:Document)=vault.original(d.filename)
     // Content providers may omit or misreport size. Bound the stream itself.
     private suspend fun copyOriginal(uri:Uri,target:File):String{
         val digest=MessageDigest.getInstance("SHA-256")
         val contextJob=currentCoroutineContext()
         requireNotNull(context.contentResolver.openInputStream(uri)){"Не удалось открыть файл"}.use{input->
-            target.outputStream().use{output->
+            vault.write(target){output->
                 val buffer=ByteArray(64*1024)
                 var total=0L
                 while(true){
@@ -112,7 +122,7 @@ class Store(val context:Context) {
         require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются PDF, JPEG, PNG и WebP"}
         var name="Документ"
         resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())name=it.getString(0) ?: name}
-        val directory=File(context.filesDir,"documents").apply{mkdirs()}
+        val directory=vault.documents
         val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
         val target=File(directory,"${UUID.randomUUID()}.$extension")
         try {
@@ -193,12 +203,12 @@ class Store(val context:Context) {
         }
     })}}
     private fun deleteUnused(filename:String){
-        if(state.value.documents.none{d->d.pages.any{it.filename==filename} || d.pages.isEmpty() && d.filename==filename})File(context.filesDir,"documents/$filename").delete()
+        if(state.value.documents.none{d->d.pages.any{it.filename==filename} || d.pages.isEmpty() && d.filename==filename})vault.original(filename).delete()
     }
     fun pageCount(d:Document):Int{
         if(d.pages.isNotEmpty())return d.pages.size
         if(d.filename.isBlank())return 0
-        return if(d.mime=="application/pdf")android.os.ParcelFileDescriptor.open(original(d),android.os.ParcelFileDescriptor.MODE_READ_ONLY).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else 1
+        return if(d.mime=="application/pdf")descriptor(d.filename).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else 1
     }
     fun pages(d:Document):List<DocumentPage>{
         if(d.pages.isNotEmpty())return d.pages
@@ -229,11 +239,11 @@ class Store(val context:Context) {
         val resolver=context.contentResolver;val mime=resolver.getType(uri) ?: ""
         require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются фото JPEG, PNG, WebP и PDF"}
         val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
-        val file=File(context.filesDir,"documents/${UUID.randomUUID()}.$extension");file.parentFile!!.mkdirs()
+        val file=vault.original("${UUID.randomUUID()}.$extension")
         try{
             val hash=copyOriginal(uri,file)
-            val count=if(mime=="application/pdf")android.os.ParcelFileDescriptor.open(file,android.os.ParcelFileDescriptor.MODE_READ_ONLY).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else{
-                val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true};android.graphics.BitmapFactory.decodeFile(file.path,bounds)
+            val count=if(mime=="application/pdf")descriptor(file.name).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else{
+                val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true};vault.read(file).use{android.graphics.BitmapFactory.decodeStream(it,null,bounds)}
                 require(bounds.outWidth>0 && bounds.outHeight>0){"Не удалось прочитать фото"};1
             }
             var removed:String?=null
@@ -385,6 +395,22 @@ class Store(val context:Context) {
 class AlivaApplication:Application(){
     val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     val store by lazy{Store(this)}
-    override fun onCreate(){super.onCreate();Reminders.channel(this);scope.launch{store.load();if(store.ready.value)store.state.value.tasks.forEach{Reminders.schedule(this@AlivaApplication,it)};RecognitionWork.recover(this@AlivaApplication)}}
+    override fun onCreate(){
+        super.onCreate()
+        Reminders.channel(this)
+        scope.launch{
+            listOf(cacheDir,noBackupFilesDir).forEach{parent->
+                parent.listFiles()?.filter{it.name.startsWith("backup-") || it.name=="camera"}?.forEach{it.deleteRecursively()}
+            }
+            openArchive()
+        }
+    }
+    fun openArchive()=scope.launch{
+        store.load()
+        if(store.ready.value){
+            Reminders.refresh(this@AlivaApplication)
+            RecognitionWork.recover(this@AlivaApplication)
+        }
+    }
 }
 fun Context.app()=applicationContext as AlivaApplication

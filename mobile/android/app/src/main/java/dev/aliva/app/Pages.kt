@@ -9,9 +9,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.ImageDecoder
 import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -137,7 +135,7 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
         val exclude=pages.firstOrNull{it.id==id}?.let{it.sharesPdf(pages)}==true
         AlertDialog(onDismissRequest={remove=null},
             title={Text(if(exclude)"Исключить страницу?" else "Удалить страницу?")},
-            text={Text(if(exclude)"Страница исчезнет из просмотра в Aliva и не попадёт в следующее распознавание. В исходном PDF и резервной копии ZIP она останется. Предыдущая расшифровка может содержать её текст." else "Остальные страницы и задачи сохранятся.")},
+            text={Text(if(exclude)"Страница исчезнет из просмотра в Aliva и не попадёт в следующее распознавание. В исходном PDF и резервной копии она останется. Предыдущая расшифровка может содержать её текст." else "Остальные страницы и задачи сохранятся.")},
             confirmButton={TextButton({remove=null;onRemove(id)}){Text(if(exclude)"Исключить" else "Удалить")}},
             dismissButton={TextButton({remove=null}){Text("Отмена")}})
     }
@@ -221,12 +219,11 @@ internal fun DocumentPage.sharesPdf(pages:List<DocumentPage>)=
     LaunchedEffect(d.id,d.revision){try{pages=withContext(Dispatchers.IO){c.app().store.pages(d)}}catch(e:Exception){failure="Не удалось открыть оригинал"}}
     LaunchedEffect(pages,index){if(pages.isEmpty())return@LaunchedEffect;bitmap=null;failure=null;pages.getOrNull(index)?.let{p->
         bitmap=withContext(Dispatchers.IO){runCatching{
-            val file=c.app().store.original(d.pageDocument(p))
-            if(p.mime=="application/pdf")ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
+            val store=c.app().store
+            if(p.mime=="application/pdf")store.descriptor(p.filename).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
                 val scale=2200f/maxOf(page.width,page.height);Bitmap.createBitmap((page.width*scale).toInt().coerceAtLeast(1),(page.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.ARGB_8888).also{it.eraseColor(android.graphics.Color.WHITE);page.render(it,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)}
             }}}
-            else if(android.os.Build.VERSION.SDK_INT>=28)ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)){decoder,info,_->val scale=minOf(1f,2200f/maxOf(info.size.width,info.size.height));decoder.setTargetSize((info.size.width*scale).toInt().coerceAtLeast(1),(info.size.height*scale).toInt().coerceAtLeast(1));decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE}
-            else decodePageBitmap(file)
+            else store.decodePageBitmap(p.filename,2200)
         }.getOrNull()}
         if(bitmap==null)failure="Не удалось прочитать страницу ${index+1}"
     }}

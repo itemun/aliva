@@ -10,6 +10,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
+import androidx.work.*
 
 object Reminders {
     const val CHANNEL="aliva-tasks"
@@ -18,6 +19,11 @@ object Reminders {
     fun cancel(c:Context,id:String){c.getSystemService(AlarmManager::class.java).cancel(intent(c,id));NotificationManagerCompat.from(c).cancel(id,1)}
     fun precise(c:Context)=Build.VERSION.SDK_INT<31 || c.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
     fun allowed(c:Context)=NotificationManagerCompat.from(c).areNotificationsEnabled() && c.getSystemService(NotificationManager::class.java).getNotificationChannel(CHANNEL)?.importance!=NotificationManager.IMPORTANCE_NONE
+    suspend fun refresh(c:Context){
+        c.app().store.snapshot{lib->
+            lib.tasks.filter{it.remind && !it.done && it.due!=null}.forEach{schedule(c,it)}
+        }
+    }
     fun schedule(c:Context,t:Task){
         c.getSystemService(AlarmManager::class.java).cancel(intent(c,t.id))
         if(!t.remind || t.done || t.due==null){NotificationManagerCompat.from(c).cancel(t.id,1);return}
@@ -52,6 +58,23 @@ class ReminderReceiver:BroadcastReceiver(){
 class RestoreReminders:BroadcastReceiver(){
     override fun onReceive(c:Context,intent:Intent){
         if(intent.action !in setOf(Intent.ACTION_BOOT_COMPLETED,Intent.ACTION_MY_PACKAGE_REPLACED,Intent.ACTION_TIME_CHANGED,Intent.ACTION_TIMEZONE_CHANGED,AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED))return
-        val pending=goAsync();c.app().scope.launch{try{c.app().store.load();c.app().store.state.value.tasks.forEach{Reminders.schedule(c,it)}}finally{pending.finish()}}
+        // The first upgrade may have many MiB to encrypt. Never wait for it in a broadcast.
+        val pending=goAsync()
+        c.app().scope.launch{
+            try{
+                WorkManager.getInstance(c).enqueueUniqueWork("restore-alarms",ExistingWorkPolicy.KEEP,
+                    OneTimeWorkRequestBuilder<RestoreScheduleWorker>().build()).result.get()
+            }finally{pending.finish()}
+        }
+    }
+}
+
+class RestoreScheduleWorker(c:Context,params:WorkerParameters):CoroutineWorker(c,params){
+    override suspend fun doWork():Result{
+        val store=applicationContext.app().store
+        store.load()
+        if(!store.ready.value)return Result.failure()
+        Reminders.refresh(applicationContext)
+        return Result.success()
     }
 }

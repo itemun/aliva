@@ -1,9 +1,7 @@
 package dev.aliva.app
 
 import android.graphics.Bitmap
-import android.graphics.ImageDecoder
 import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
@@ -85,19 +83,12 @@ fun Task.whenText():String=due?.let{if(dateOnly)Instant.ofEpochMilli(it).atZone(
     var preview by remember(d.filename,pageIndex){mutableStateOf<Bitmap?>(null)}
     LaunchedEffect(d.filename,pageIndex){
         preview=withContext(Dispatchers.IO){runCatching{
-            val file=c.app().store.original(d)
-            if(!file.exists())null
-            else if(d.mime=="application/pdf")ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(pageIndex).use{page->
+            val store=c.app().store
+            if(d.mime=="application/pdf")store.descriptor(d.filename).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(pageIndex).use{page->
                 val scale=640f/maxOf(page.width,page.height)
                 Bitmap.createBitmap((page.width*scale).toInt().coerceAtLeast(1),(page.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.ARGB_8888).also{it.eraseColor(android.graphics.Color.WHITE);page.render(it,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)}
             }}}
-            else if(android.os.Build.VERSION.SDK_INT>=28)ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)){decoder,info,_->
-                val scale=minOf(1f,640f/maxOf(info.size.width,info.size.height));decoder.setTargetSize((info.size.width*scale).toInt().coerceAtLeast(1),(info.size.height*scale).toInt().coerceAtLeast(1));decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE
-            } else {
-                val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true};android.graphics.BitmapFactory.decodeFile(file.path,bounds)
-                var sample=1;while(maxOf(bounds.outWidth,bounds.outHeight)/sample>640)sample*=2
-                android.graphics.BitmapFactory.decodeFile(file.path,android.graphics.BitmapFactory.Options().apply{inSampleSize=sample})
-            }
+            else store.decodePageBitmap(d.filename,640)
         }.getOrNull()}
     }
     Surface(modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick=onOpen),color=Soft){

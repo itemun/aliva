@@ -74,7 +74,11 @@ object Backups {
                 require(d.groupId==null || lib.groups.any{it.id==d.groupId && it.person==d.person}){"Нарушена связь обследования"}
                 require(d.resultForTaskId==null || lib.tasks.any{it.id==d.resultForTaskId && it.person==d.person}){"Нарушена связь результата"}
             }
-            lib.tasks.forEach{t->require(t.documentId==null || lib.documents.any{it.id==t.documentId && it.person==t.person}){"Нарушена связь задачи"}}
+            lib.tasks.forEach{t->
+                require(t.repeatEvery in 1..365 && (t.repeatUnit==RepeatUnit.NONE || t.due!=null) &&
+                    t.leads.isNotEmpty() && t.leads.all{it in 0..MAX_LEAD} &&
+                    (t.repeatAnchor==null || runCatching{java.time.LocalDateTime.parse(t.repeatAnchor)}.isSuccess)){"Некорректное расписание задачи"}
+                require(t.documentId==null || lib.documents.any{it.id==t.documentId && it.person==t.person}){"Нарушена связь задачи"}}
             PreparedBackup(dir,lib)
         }catch(e:Exception){dir.deleteRecursively();throw IllegalArgumentException(e.message ?: "Не удалось прочитать копию",e)}
     }
@@ -90,7 +94,7 @@ object Backups {
                 val tasks=current.tasks+incoming.tasks.filter{t->current.tasks.none{it.id==t.id}}.map{t->
                     // Restoring an old archive must not produce a burst of old notifications.
                     val source=current.documents.firstOrNull{it.id==t.documentId} ?: incoming.documents.firstOrNull{it.id==t.documentId}
-                    t.copy(remind=t.remind && t.due!=null && t.due>System.currentTimeMillis(),documentId=if(source?.person==t.person)t.documentId else null,evidence=if(source?.person==t.person)t.evidence else "",suggestionId=if(source?.person==t.person)t.suggestionId else null)
+                    t.copy(delivered=(t.delivered+t.pendingLeads().filter{t.alarmAt(it)<=System.currentTimeMillis()}).distinct(),remind=t.remind && t.due!=null && t.due>System.currentTimeMillis(),documentId=if(source?.person==t.person)t.documentId else null,evidence=if(source?.person==t.person)t.evidence else "",suggestionId=if(source?.person==t.person)t.suggestionId else null)
                 }
                 val groups=current.groups+incoming.groups.filter{g->current.groups.none{it.id==g.id}}
                 val docs=current.documents+incoming.documents.filter{d->current.documents.none{it.id==d.id}}.map{d->d.copy(

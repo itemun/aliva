@@ -26,6 +26,10 @@ import java.time.format.DateTimeFormatter
 
 fun Document.displayName():String {
     if(!reviewed && !metadataConfirmed && !extraction?.title.isNullOrBlank())return extraction!!.title
+    if(name=="Новое исследование" && !metadataConfirmed && !reviewed){
+        val source=if(mime=="application/pdf")"PDF" else "Фото"
+        return "$source · "+Instant.ofEpochMilli(created).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM, HH:mm",Ru))
+    }
     val raw=name.removeSuffix(".jpg").removeSuffix(".jpeg").removeSuffix(".png").removeSuffix(".pdf")
     return if(raw.matches(Regex("[0-9a-fA-F-]{32,}")) || name.isBlank()) {
         if(mime=="application/pdf")"PDF-документ" else "Фото документа"

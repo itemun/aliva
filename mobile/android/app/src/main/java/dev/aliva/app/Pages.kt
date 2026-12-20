@@ -74,6 +74,7 @@ fun Document.stale()=extraction!=null && revision!=recognizedRevision
     BackHandler{leave()}
     LazyColumn(Modifier.fillMaxSize(),verticalArrangement=Arrangement.spacedBy(14.dp)){
         item{BackLink{leave()}}
+        if(d.pendingResult!=null)item{Caption(if(person.trim()==d.draftOwner)"После сохранения документ появится в выполненной задаче." else "Вы сменили владельца. Документ сохранится отдельно.")}
         if(failure!=null)item{Text(failure.orEmpty(),color=MaterialTheme.colorScheme.error)}
         item{Heading(if(d.draft)"Страницы документа" else "Изменить страницы","${pageCountLabel(pages.size)} · до 100 МБ на файл")}
         if(d.draft){
@@ -297,7 +298,7 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
                         item{
                             Caption("Отправим в облако только выбранные страницы. Оригинал останется на телефоне.")
                             if(ready.isNotEmpty())Caption("Уже готово: ${ready.size}. Эти страницы повторно не отправим.")
-                            if(known.isNotEmpty())Caption("При повторном выборе текст этих страниц обновится. Остальной текст сохранится.")
+                            if(known.isNotEmpty())Caption("Повторное распознавание обновит ответ модели. Ваши исправления сохранятся.")
                             if(chosen.size>60)Caption("После 60 запросов за час возможна пауза. Aliva продолжит автоматически.")
                         }
                         itemsIndexed(pages,key={_,page->page.id}){index,page->

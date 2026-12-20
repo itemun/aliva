@@ -28,9 +28,9 @@ fun reminderLabel(task:Task,allowed:Boolean,precise:Boolean):String=when{
     task.done->"Выполнено"
     !allowed->"Уведомления запрещены · настройте в задаче"
     task.notifiedAt!=null->"Напоминание отправлено"
-    task.due!=null && task.due<=System.currentTimeMillis()->"Время напоминания прошло"
-    !precise->"Напомним · возможна задержка Android"
-    else->"Напомним: ${task.whenText()}"
+    task.nextAlarm()==null->"Срок напоминания прошёл"
+    task.nextAlarm()!!<=System.currentTimeMillis()->"Напоминание ожидает отправки"
+    else->"Напомним · "+dayText(task.nextAlarm()!!)+if(precise)"" else " · возможна задержка Android"
 }
 @Composable fun CategoryControl(value:String,onChange:(String)->Unit){
     var show by remember{mutableStateOf(false)};var custom by remember{mutableStateOf("")};var own by remember{mutableStateOf(false)}

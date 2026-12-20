@@ -39,6 +39,7 @@ class MvpInstrumentation:Instrumentation(){
             check(store.pageCount(Document(name="Empty draft",filename="",mime="image/jpeg",hash="",draft=true))==0)
             val inherited=store.createDraft("Family Test")
             check(inherited.person=="Family Test" && store.discardEmptyDraft(inherited.id))
+            release112Checks(store,first)
             release111Checks(store,first)
             val abandoned=store.createDraft()
             check(!abandoned.hasDraftContent())
@@ -154,10 +155,11 @@ class MvpInstrumentation:Instrumentation(){
             check(store.state.value.tasks.count{it.documentId==first.id}==1){"confirmation must be idempotent"}
             store.saveTask(task.copy(title="Legacy renamed"))
             check(store.state.value.taskForSuggestion(first.id,suggestion)?.id==task.id){"legacy source identity must survive renaming"}
-            val alarm=task.copy(due=System.currentTimeMillis()+2500,remind=true)
+            val alarm=task.copy(due=System.currentTimeMillis()+63000,remind=true,leads=listOf(1))
             store.saveTask(alarm)
             withTimeout(18000){while(c.getSystemService(NotificationManager::class.java).activeNotifications.none{it.tag==alarm.id} || store.state.value.tasks.first{it.id==alarm.id}.notifiedAt==null)delay(250)}
             check(store.state.value.tasks.first{it.id==alarm.id}.notifiedAt!=null){"delivery must be persisted"}
+            check(System.currentTimeMillis()<alarm.due!! && store.state.value.tasks.first{it.id==alarm.id}.delivered==listOf(1))
             Reminders.schedule(c,store.state.value.tasks.first{it.id==alarm.id});delay(200)
             check(c.getSystemService(NotificationManager::class.java).activeNotifications.any{it.tag==alarm.id}){"resuming app must preserve delivered notifications"}
             check(reminderLabel(alarm,false,true).contains("запрещены"))
@@ -225,6 +227,7 @@ class MvpInstrumentation:Instrumentation(){
             store.linkResult(resultDoc.id,linked.id,true)
             check(store.state.value.tasks.first{it.id==linked.id}.done)
             store.saveGroup(null,"Backup group","Test","2025-01-03",setOf(draft.id,resultDoc.id))
+            store.correctText(doc().id,doc().revision,doc().pages[1].id,"[неразборчиво]","Backup correction")
             val backupFile=File(c.cacheDir,"camera/test-backup.zip")
             val backupUri=FileProvider.getUriForFile(c,"${c.packageName}.files",backupFile)
             Backups.export(c,backupUri)
@@ -242,6 +245,7 @@ class MvpInstrumentation:Instrumentation(){
             store.deleteDocument(doc());store.deleteDocument(resultDoc);store.deleteTask(linked)
             val restored=Backups.restore(c,prepared)
             check(restored.documents==2 && restored.tasks==1 && restored.groups==1)
+            check(doc().transcript().first{it.number==2}.text=="Backup correction" && doc().extraction!!.pages[1].text=="[неразборчиво]")
             check(doc().pages.map{it.id to it.pdfIndex}==savedPages && doc().pages.all{File(c.filesDir,"documents/${it.filename}").exists()})
             check(store.state.value.documents.first{it.id==resultDoc.id}.resultForTaskId==linked.id)
             check(store.state.value.tasks.first{it.id==linked.id}.done)
@@ -273,9 +277,90 @@ class MvpInstrumentation:Instrumentation(){
             if(!account.exists)account.create("test-user","test-password-123")
             check(account.verify("test-user","test-password-123"));check(!account.verify("test-user","wrong-password"))
             check(!validDate("2026-02-30"));check(validDate("2026-12-04"));check(isoMillis("not a date")==null)
-            result.putString("stream","PASS: 0.1.11 dates, ownership safeguards, duplicate import, month, settings; 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
+            result.putString("stream","PASS: 0.1.12 corrections, filtering, repeat calendar, multiple alerts, advance alarm, recommendation reminders, result flows; 0.1.11 dates, ownership safeguards, duplicate import, month, settings; 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
+    private suspend fun release112Checks(store:Store,first:Document){
+        val initial=store.state.value
+        val now=System.currentTimeMillis()
+        val page=store.pages(first).single()
+        val doc=first.copy(id="report-112",person="A",pages=listOf(page,page.copy(id="b")),
+            extraction=Extraction(title="Synthetic",date="2025-03-15",category="Анализы",
+                pages=listOf(PageText(1,"machine1"),PageText(2,"machine2"))))
+        val timed=Task(title="Visit",person="A",documentId=doc.id,suggestionId="synth",
+            due=now+9*86400000L,remind=true,leads=listOf(0,15,1440),repeatEvery=6,repeatUnit=RepeatUnit.MONTH)
+        fun source()=store.state.value.documents.first{it.id==doc.id}
+        try{
+            store.change{it.copy(documents=it.documents+doc)}
+            check(doc.status()==DocStatus.REVIEW && doc.status().attention)
+            check(doc.copy(ocr=OcrProgress.start(0,9,setOf(3,8),null),ocrState="running").statusLine().contains("0 из 2"))
+            check(doc.copy(ocrState="failed").status().attention && !doc.copy(reviewed=true).status().attention)
+            check(doc.copy(extraction=Extraction(pages=listOf(PageText(2,"",status="unreadable")))).status()==DocStatus.PARTIAL)
+            store.correctText(doc.id,0,"b","machine2","manual correction")
+            val filter=ArchiveFilter("A","Анализы",DocStatus.REVIEW,from="2025-03-15",to="2025-03-15")
+            check(filter.accepts(source(),"Manual") && !filter.accepts(source(),"machine2"))
+            check(!filter.copy(owner="B").accepts(source()) && !filter.copy(to="2025-03-14").accepts(source()))
+            check(source().extraction==doc.extraction)
+            val disk=Store(targetContext);disk.load()
+            check(disk.state.value.documents.first{it.id==doc.id}.visibleText().contains("manual"))
+            check(runCatching{store.correctText(doc.id,0,"b","machine2","stale")}.isFailure)
+            store.movePage(doc.id,"b",-1)
+            check(source().stale() && !source().visibleText().contains("manual"))
+            store.saveExtraction(doc.id,Extraction(pages=listOf(PageText(1,"new OCR"))))
+            check(source().transcript().single().text=="manual correction" && source().corrections["b"]?.original=="machine2")
+            store.correctText(doc.id,1,"b","manual correction",null)
+            check(source().transcript().single().text=="new OCR" && source().corrections.isEmpty())
+            val old=json.decodeFromString<Task>("""{"title":"old","remind":true,"due":1234}""")
+            check(old.nextAlarm()==1234L && old.repeatUnit==RepeatUnit.NONE)
+            val legacy=first.copy(extraction=Extraction(text="legacy"))
+            check(legacy.transcript().single().machine=="legacy")
+            check(timed.nextAlarm()==timed.alarmAt(1440))
+            val afterDay=timed.markDelivered(timed.alarmAt(1440))
+            check(afterDay.nextAlarm()==timed.alarmAt(15) && afterDay.notifiedAt==null)
+            val later=afterDay.copy(leads=listOf(0,15,60,1440))
+            later.validatePlan(timed.alarmAt(1440)+5000,afterDay)
+            check(later.nextAlarm()==timed.alarmAt(60))
+            check(json.decodeFromString<Task>(json.encodeToString(Task.serializer(),later))==later)
+            check(afterDay.markDelivered(timed.due!!).nextAlarm()==null)
+            check(runCatching{timed.copy(due=now+1000).validatePlan(now)}.isFailure)
+            check(runCatching{timed.copy(due=null,remind=false).validatePlan(now)}.isFailure)
+            check(runCatching{timed.copy(leads=listOf(-1)).validatePlan(now)}.isFailure)
+            val jan=timed.copy(due=isoMillis("2027-01-31"),repeatEvery=1,remind=false)
+            val feb=jan.nextOccurrence(jan.due!!)!!
+            check(feb.due==isoMillis("2027-02-28") && feb.nextOccurrence(feb.due!!)!!.due==isoMillis("2027-03-31"))
+            check(jan.nextOccurrence(isoMillis("2027-08-03")!!)!!.due==isoMillis("2027-08-31"))
+            val leap=jan.copy(due=isoMillis("2024-02-29"),repeatUnit=RepeatUnit.YEAR)
+            check(leap.nextOccurrence(isoMillis("2027-05-01")!!)!!.due==isoMillis("2028-02-29"))
+            check(jan.copy(repeatUnit=RepeatUnit.WEEK,repeatEvery=2).nextOccurrence(jan.due!!)!!.due==isoMillis("2027-02-14"))
+            check(jan.copy(repeatUnit=RepeatUnit.DAY).nextOccurrence(jan.due!!)!!.due==isoMillis("2027-02-01"))
+            check(store.confirm(doc.id,"Test","","A","Анализы",listOf(timed))==1)
+            check(store.confirm(doc.id,"Test","","A","Анализы",listOf(timed))==0)
+            store.setCompleted(timed.id,true);store.setCompleted(timed.id,true)
+            val history=store.state.value.tasks.filter{it.documentId==doc.id}
+            val next=history.single{!it.done}
+            check(next.repeatEvery==6 && next.leads==timed.leads && next.suggestionId==null && next.due!!>timed.due!!)
+            val done=history.single{it.done}
+            check(!done.canUseResult(doc) && !done.canUseResult(first))
+            val blank=store.createDraft("A",timed.id)
+            check(store.discardEmptyDraft(blank.id))
+            val draft=store.createDraft("A",timed.id)
+            store.change{lib->lib.copy(documents=lib.documents.map{if(it.id==draft.id)it.copy(pages=listOf(page))else it})}
+            store.finishDraft(draft.id,"A","Result")
+            check(store.state.value.documents.single{it.id==draft.id}.resultForTaskId==timed.id)
+            check(runCatching{store.linkResult(doc.id,timed.id,false,true)}.isFailure)
+            check(runCatching{store.linkResult(draft.id,timed.id,false,true)}.isFailure)
+            val another=doc.copy(id="existing-result",extraction=null)
+            store.change{it.copy(documents=it.documents+another)}
+            store.linkResult(another.id,timed.id,false,true)
+            check(store.state.value.documents.count{it.resultForTaskId==timed.id}==2)
+            store.setCompleted(timed.id,false);store.setCompleted(timed.id,true)
+            check(store.state.value.tasks.count{it.documentId==doc.id}==2)
+        }finally{
+            store.state.value.tasks.filter{it.documentId==doc.id}.forEach{Reminders.cancel(targetContext,it.id)}
+            store.change{initial}
+        }
+    }
+
     private suspend fun release111Checks(store:Store,first:Document){
         val initial=store.state.value
         val src=first.copy(id="two-visits",person="A")

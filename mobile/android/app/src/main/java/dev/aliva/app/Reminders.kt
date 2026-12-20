@@ -21,10 +21,10 @@ object Reminders {
     fun schedule(c:Context,t:Task){
         c.getSystemService(AlarmManager::class.java).cancel(intent(c,t.id))
         if(!t.remind || t.done || t.due==null){NotificationManagerCompat.from(c).cancel(t.id,1);return}
-        if(t.notifiedAt!=null)return
+        val target=t.nextAlarm() ?: return
         val manager=c.getSystemService(AlarmManager::class.java)
         // Catch-up once after reboot; completion and delivery are checked against persisted state.
-        val at=maxOf(t.due,System.currentTimeMillis()+1500)
+        val at=maxOf(target,System.currentTimeMillis()+1500)
         try{if(precise(c))manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,intent(c,t.id)) else manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,intent(c,t.id))}
         catch(e:SecurityException){manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,intent(c,t.id))}
     }
@@ -36,14 +36,15 @@ class ReminderReceiver:BroadcastReceiver(){
         c.app().scope.launch { try {
             c.app().store.load()
             val t=c.app().store.state.value.tasks.firstOrNull{it.id==id} ?: return@launch
-            if(t.done || !t.remind || t.notifiedAt!=null || t.due==null)return@launch
-            if(t.due>System.currentTimeMillis()+1000){Reminders.schedule(c,t);return@launch}
+            val target=t.nextAlarm() ?: return@launch
+            if(target>System.currentTimeMillis()+1000){Reminders.schedule(c,t);return@launch}
             if(!Reminders.allowed(c))return@launch
             val open=PendingIntent.getActivity(c,0,Intent(c,MainActivity::class.java).setData(Uri.parse("aliva://task/$id")).putExtra("taskId",id),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val n=NotificationCompat.Builder(c,Reminders.CHANNEL).setSmallIcon(R.drawable.ic_aliva).setContentTitle("Aliva · напоминание").setContentText("У Вас есть запланированная задача").setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setContentIntent(open).setAutoCancel(true).build()
             if(Build.VERSION.SDK_INT<33 || ContextCompat.checkSelfPermission(c,Manifest.permission.POST_NOTIFICATIONS)==PackageManager.PERMISSION_GRANTED){
                 NotificationManagerCompat.from(c).notify(id,1,n)
-                c.app().store.change{it.copy(tasks=it.tasks.map{x->if(x.id==id)x.copy(notifiedAt=System.currentTimeMillis())else x})}
+                c.app().store.change{it.copy(tasks=it.tasks.map{x->if(x.id==id && x.due==t.due && x.leads==t.leads)x.markDelivered(System.currentTimeMillis())else x})}
+                c.app().store.state.value.tasks.firstOrNull{it.id==id}?.let{Reminders.schedule(c,it)}
             }
         }finally{pending.finish()} }
     }

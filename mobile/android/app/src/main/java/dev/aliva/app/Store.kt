@@ -20,8 +20,12 @@ import java.util.UUID
 @Serializable data class PageText(val page:Int,val text:String,val status:String="ok",val detail:PageDetail?=null)
 @Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
 @Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
-@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null,val draftOwner:String="Я")
-@Serializable data class Task(val id:String=UUID.randomUUID().toString(),val title:String,val person:String="Я",val due:Long?=null,val remind:Boolean=false,val done:Boolean=false,val documentId:String?=null,val evidence:String="",val notifiedAt:Long?=null,val dateOnly:Boolean=false,val suggestionId:String?=null)
+@Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null,val draftOwner:String="Я",
+    val corrections:Map<String,TextCorrection> = emptyMap(),val pendingResult:String?=null)
+@Serializable data class Task(val id:String=UUID.randomUUID().toString(),val title:String,val person:String="Я",val due:Long?=null,val remind:Boolean=false,val done:Boolean=false,val documentId:String?=null,val evidence:String="",val notifiedAt:Long?=null,val dateOnly:Boolean=false,val suggestionId:String?=null,
+    val leads:List<Int> = listOf(0),val delivered:List<Int> = emptyList(),
+    val repeatUnit:RepeatUnit=RepeatUnit.NONE,val repeatEvery:Int=1,val repeatAnchor:String?=null,
+    val completedAt:Long?=null)
 @Serializable data class ExamGroup(val id:String=UUID.randomUUID().toString(),val name:String,val person:String="Я",val date:String="")
 @Serializable data class Library(val documents:List<Document> = emptyList(),val tasks:List<Task> = emptyList(),val groups:List<ExamGroup> = emptyList())
 fun Document.hasDraftContent(name:String=this.name,person:String=this.person)=
@@ -127,8 +131,21 @@ class Store(val context:Context) {
         var saved=task
         change{library->
             val previous=library.tasks.firstOrNull{it.id==task.id}
+            task.validatePlan(System.currentTimeMillis(),previous)
             // Changing the source invalidates the quote and recognition identity, even if a caller forgets.
             saved=if(previous!=null && previous.documentId!=task.documentId)task.copy(evidence="",suggestionId=null) else task
+            if(previous!=null){
+                val retained=previous.due==saved.due && previous.remind && saved.remind
+                val delivered=when{
+                    !retained->emptyList()
+                    previous.notifiedAt!=null->previous.leads.intersect(saved.leads.toSet()).toList()
+                    else->previous.delivered.filter{it in saved.leads}
+                }
+                val sameSeries=previous.due==saved.due && previous.repeatUnit==saved.repeatUnit && previous.repeatEvery==saved.repeatEvery
+                saved=saved.copy(delivered=delivered,
+                    notifiedAt=previous.notifiedAt?.takeIf{retained && delivered.containsAll(saved.leads)},
+                    repeatAnchor=if(sameSeries)previous.repeatAnchor else null)
+            }
             if(previous!=null && previous.documentId==saved.documentId && saved.evidence==previous.evidence && saved.suggestionId==null){
                 if(previous.suggestionId!=null)saved=saved.copy(suggestionId=previous.suggestionId)
                 val source=library.documents.firstOrNull{it.id==previous.documentId}?.extraction?.tasks?.separateVisits()?.singleOrNull{previous.matchesLegacy(it.title,it.evidence,isoMillis(it.date.orEmpty()))}
@@ -139,6 +156,15 @@ class Store(val context:Context) {
             if(duplicate!=null){saved=duplicate;library}else library.copy(tasks=library.tasks.filterNot{it.id==saved.id}+saved)
         }
         Reminders.schedule(context,saved);return saved
+    }
+    suspend fun setCompleted(id:String,done:Boolean,now:Long=System.currentTimeMillis()){
+        var updates=listOf<Task>()
+        change{library->
+            val result=library.toggleCompletion(id,done,now)
+            updates=result.tasks.filter{it.id==id}+result.tasks.drop(library.tasks.size)
+            result
+        }
+        updates.forEach{Reminders.schedule(context,it)}
     }
     suspend fun deleteTask(task:Task){change{it.copy(tasks=it.tasks.filterNot{t->t.id==task.id},documents=it.documents.map{d->if(d.resultForTaskId==task.id)d.copy(resultForTaskId=null)else d})};Reminders.cancel(context,task.id)}
     suspend fun deleteDocument(d:Document){
@@ -179,10 +205,13 @@ class Store(val context:Context) {
         val count=pageCount(d)
         return (0 until count).map{DocumentPage(id="${d.id}-page-$it",filename=d.filename,mime=d.mime,hash=d.hash,pdfIndex=it)}
     }
-    suspend fun createDraft(owner:String="Я"):Document{
+    suspend fun createDraft(owner:String="Я",resultFor:String?=null):Document{
         require(owner.isNotBlank())
-        val d=Document(person=owner,draftOwner=owner,name="Новое исследование",filename="",mime="image/jpeg",hash="",draft=true)
-        change{it.copy(documents=it.documents+d)};return d
+        val d=Document(person=owner,draftOwner=owner,pendingResult=resultFor,name="Новое исследование",filename="",mime="image/jpeg",hash="",draft=true)
+        change{lib->
+            require(resultFor==null || lib.tasks.any{it.id==resultFor && it.person==owner && it.done}){"Проверьте владельца и состояние задачи"}
+            lib.copy(documents=lib.documents+d)
+        };return d
     }
     /** Re-check under the write lock: a page imported meanwhile must never be discarded. */
     suspend fun discardEmptyDraft(id:String):Boolean{
@@ -194,7 +223,8 @@ class Store(val context:Context) {
         }
         return removed
     }
-    private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1,ocr=null,ocrState="",ocrJobId=null,ocrError="")
+    private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(
+        corrections=d.corrections.filterKeys{key->pages.any{it.id==key} || key==LEGACY_TEXT},pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1,ocr=null,ocrState="",ocrJobId=null,ocrError="")
     suspend fun addPages(id:String,uri:Uri,replaceId:String?=null,approvedDuplicate:String?=null)=withContext(Dispatchers.IO){
         val resolver=context.contentResolver;val mime=resolver.getType(uri) ?: ""
         require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются фото JPEG, PNG, WebP и PDF"}
@@ -246,7 +276,10 @@ class Store(val context:Context) {
         library.copy(documents=library.documents.map{d->if(d.id!=id)d else{
             require(d.pages.isNotEmpty() || d.filename.isNotBlank()){"Сначала добавьте страницу"}
             check(d.person==person.trim() || (d.draft && !library.ownerLinks(d).connected)){"Измените владельца в карточке документа"}
-            d.copy(metadataConfirmed=d.metadataConfirmed || (name?.trim()?.isNotBlank()==true && name.trim()!="Новое исследование"),draft=false,person=person.trim(),resultForTaskId=if(d.person==person.trim())d.resultForTaskId else null,name=name?.trim()?.ifBlank{d.name} ?: d.name,groupId=if(d.person==person.trim())d.groupId else null)
+            val result=d.pendingResult?.let{taskId->library.tasks.firstOrNull{
+                it.id==taskId && it.done && it.person==person.trim() && it.documentId!=d.id
+            }?.id}
+            d.copy(pendingResult=null,metadataConfirmed=d.metadataConfirmed || (name?.trim()?.isNotBlank()==true && name.trim()!="Новое исследование"),draft=false,person=person.trim(),resultForTaskId=result ?: if(d.person==person.trim())d.resultForTaskId else null,name=name?.trim()?.ifBlank{d.name} ?: d.name,groupId=if(d.person==person.trim())d.groupId else null)
         }})
     }}
 
@@ -269,20 +302,40 @@ class Store(val context:Context) {
             }.toMutableList()
             tasks.forEach{n->
                 val duplicate=accepted.any{it.documentId==id && (n.suggestionId!=null && it.suggestionId==n.suggestionId || it.matchesLegacy(n.title,n.evidence,n.due))}
-                if(!duplicate){accepted+=n.copy(documentId=id,person=person);count++}
+                if(!duplicate){
+                    n.validatePlan(System.currentTimeMillis())
+                    accepted+=n.copy(documentId=id,person=person);count++
+                }
             }
             library.copy(documents=library.documents.map{d->if(d.id==id)d.copy(name=title,date=date,person=person,category=category,reviewed=true,metadataConfirmed=true,resultForTaskId=if(old.person==person)old.resultForTaskId else null,groupId=if(old.person==person)d.groupId else null)else d},tasks=accepted).cleanGroups()
         }
         state.value.tasks.filter{it.documentId==id}.forEach{Reminders.schedule(context,it)}
         return count
     }
-    suspend fun linkResult(documentId:String,taskId:String?,complete:Boolean){
+    suspend fun linkResult(documentId:String,taskId:String?,complete:Boolean,onlyFree:Boolean=false){
+        var updates=listOf<Task>()
         change{library->
             val doc=library.documents.first{it.id==documentId}
-            if(taskId!=null)require(library.tasks.any{it.id==taskId && it.person==doc.person && it.documentId!=documentId}){"Выберите задачу этого человека"}
-            library.copy(documents=library.documents.map{if(it.id==documentId)it.copy(resultForTaskId=taskId)else it},tasks=library.tasks.map{if(it.id==taskId && complete)it.copy(done=true)else it})
+            if(onlyFree)require(!doc.draft && doc.resultForTaskId==null){"Документ уже связан с другой задачей"}
+            if(taskId!=null)require(library.tasks.any{it.id==taskId && it.person==doc.person && it.documentId!=documentId && (!onlyFree || it.done)}){"Выберите задачу этого человека"}
+            val next=if(taskId!=null && complete)library.toggleCompletion(taskId,true,System.currentTimeMillis()) else library
+            updates=next.tasks.filter{it.id==taskId}+next.tasks.drop(library.tasks.size)
+            next.copy(documents=next.documents.map{if(it.id==documentId)it.copy(resultForTaskId=taskId)else it})
         }
-        state.value.tasks.firstOrNull{it.id==taskId}?.let{Reminders.schedule(context,it)}
+        updates.forEach{Reminders.schedule(context,it)}
+    }
+    suspend fun correctText(id:String,revision:Int,key:String,expected:String,value:String?){
+        change{lib->
+            val d=lib.documents.first{it.id==id}
+            check(!d.stale() && !d.ocrBusy() && d.revision==revision){"Документ изменился. Откройте текст заново."}
+            val page=d.transcript().firstOrNull{it.key==key}
+            check(page!=null && page.text==expected){"Текст уже изменился. Проверьте страницу."}
+            val edits=if(value==null)d.corrections-key else {
+                require(value.isNotBlank()){"Введите текст или вернитесь к распознанному варианту"}
+                d.corrections+(key to TextCorrection(value,d.corrections[key]?.original ?: page.machine))
+            }
+            lib.copy(documents=lib.documents.map{if(it.id==id)d.copy(corrections=edits)else it})
+        }
     }
     suspend fun setOcrState(id:String,jobId:String,state:String,message:String="",renew:Set<Int> = emptySet()){
         change{library->library.copy(documents=library.documents.map{d->

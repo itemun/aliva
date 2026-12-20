@@ -101,7 +101,7 @@ class Recognition(private val c:Context){
                 val image=try{pageImage(d,page)}catch(e:Exception){
                     throw PageFailure("Не удалось открыть страницу. Проверьте оригинал или переснимите её.")
                 }
-                if(image.length>5*1024*1024)throw PageFailure("Фото слишком большое. Переснимите страницу.")
+                if(image.length>5*1024*1024)throw PageFailure("Фото слишком большое. Откройте «Изменить страницы» и переснимите лист.")
                 sent=true
                 send(RecognitionRequest(pageId=id,images=listOf(image)))
             }else send(poll)
@@ -124,11 +124,11 @@ class Recognition(private val c:Context){
                 }
                 401,403->throw PageFailure("Проверьте код доступа к распознаванию в профиле.")
                 409,410->throw PageFailure("Запрос устарел. Продолжите распознавание.",renew=true)
-                413->throw PageFailure("Фото слишком большое. Переснимите страницу.")
+                413->throw PageFailure("Фото слишком большое. Откройте «Изменить страницы» и переснимите лист.")
                 429->if(body.contains("\"hourly_limit\""))
-                    throw PageFailure("Достигнут часовой лимит сервиса.",transient=true,quota=true)
+                    throw PageFailure("Часовой лимит исчерпан. Он обновится в течение часа.",transient=true,quota=true)
                 else throw PageFailure("Сервис занят.",transient=true)
-                502->if(body.contains("\"invalid_result\""))throw PageFailure("Не удалось разобрать ответ модели.",renew=true)
+                502->if(body.contains("\"invalid_result\""))throw PageFailure("Модель вернула неполный ответ. Повторите эту страницу. Если ошибка повторится, проверьте снимок.",renew=true)
                     else throw PageFailure("Сервис временно недоступен.",transient=true)
                 503,504->throw PageFailure(if(code==504)"Модель не успела ответить." else "Модель временно недоступна.",
                     transient=true,renew=body.contains("\"provider_timeout\"") || body.contains("\"provider_unavailable\""))

@@ -131,13 +131,17 @@ class RecognitionWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p){
             val errors=processBatch(store,d,job,numbers,{page,key->
                 withTimeoutOrNull(320_000L){
                     try{client.recognizePage(d,page,key)}
-                    catch(e:IOException){throw PageFailure("Не удалось связаться с сервером.",transient=true)}
+                    catch(e:IOException){throw PageFailure("Сервер не отвечает. Проверьте подключение к интернету.",transient=true)}
                 } ?: throw PageFailure("Сервер не ответил вовремя.",transient=true)
             },client::acknowledge)
             if(errors.isEmpty())return Result.success()
             val retry=errors.values.all{it.transient && (it.quota || runAttemptCount<3)}
             val reason=errors.values.firstOrNull{!it.transient} ?: errors.values.first()
-            val note=if(retry)"${reason.reason} Повторим автоматически." else reason.reason
+            val note=when{
+                retry->"${reason.reason} Повторим автоматически."
+                reason.transient->"${reason.reason} Продолжите с сохранённого места."
+                else->reason.reason
+            }
             val label=if(errors.size==1)"Страница" else "Страницы"
             store.setOcrState(d.id,job,if(retry)"queued" else "failed","$label ${errors.keys.joinToString()}. $note",
                 renew=errors.filterValues{it.renew}.keys)

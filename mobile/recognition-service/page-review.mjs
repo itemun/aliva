@@ -66,7 +66,18 @@ function regionsFor(raw,page){
 export async function readPage(image,config,prompt,schema,validate,request){
   const allow=config.chargeExtra??(()=>true);
   const format=routingSchema(schema);
-  async function full(hand){
+  async function measured(step,model,work){
+    const started=performance.now();
+    try{
+      const value=await work();
+      config.timing?.(step,model,started);
+      return value;
+    }catch(error){
+      config.timing?.(step,model,started,error?.name==='TimeoutError'?'timeout':'failed');
+      throw error;
+    }
+  }
+  const full=hand=>measured(hand?'hand_page':'auto_page',hand?config.handwritingModel:config.model,async()=>{
     const raw=await request(image,hand,prompt+routing+(hand?handPrompt:''),format);
     // Never let provider-defined fields enable a trusted print result or enter a review.
     const pages=raw.pages?.map(({page,status,text})=>({page,status,text}));
@@ -74,7 +85,7 @@ export async function readPage(image,config,prompt,schema,validate,request){
       pages?.[0]?.status==='ok' && pages[0].text?.trim() && !pages[0].text.includes('[неразборчиво]');
     const clean=validate({...raw,pages,tasks:print?raw.tasks:[],summary:print?raw.summary:''},1);
     return {raw,clean,page:clean.pages[0],print};
-  }
+  });
 
   let attempt=await full(config.handwritten===true);
   if(attempt.print)return {...attempt.clean,pages:[{...attempt.page,checkedPrint:true}]};
@@ -84,7 +95,10 @@ export async function readPage(image,config,prompt,schema,validate,request){
   if(!config.handwritten && reason!=='partial'){
     // Preserve a readable first pass if quota or provider fails, never its suggestions.
     try{
-      if(!allow())throw new Error('budget');
+      if(!allow()){
+        config.timing?.('hand_page',config.handwritingModel,performance.now(),'quota_skip');
+        throw new Error('budget');
+      }
       const second=await full(true);
       if(second.page.status==='unreadable' && attempt.page.status!=='unreadable')reason='unavailable';
       else attempt=second;
@@ -96,8 +110,11 @@ export async function readPage(image,config,prompt,schema,validate,request){
     let alternative='';
     try{
       if(reason!=='unavailable'){
-        const crop=await enlarge(image,box);
-        if(allow())alternative=bounded((await request(crop,true,fragmentPrompt,textSchema,1800)).text,3500);
+        const n=fragments.length+1;
+        const crop=await measured('crop_'+n,'-',()=>enlarge(image,box));
+        if(allow())alternative=await measured('read_'+n,config.handwritingModel,async()=>
+          bounded((await request(crop,true,fragmentPrompt,textSchema,1800)).text,3500));
+        else config.timing?.('read_'+n,config.handwritingModel,performance.now(),'quota_skip');
       }
     }catch{ /* A failed extra read never discards the original page. */ }
     fragments.push({box,quote,alternative});

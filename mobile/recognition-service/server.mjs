@@ -83,11 +83,23 @@ class ProviderFailure extends Error {
 const pageKey=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const completedLifetime=15*60*1000;
 
-export function createServer({accessToken,recognizer,now=Date.now}){
+export function createServer({accessToken,recognizer,now=Date.now,timingLog}){
   if(!accessToken || accessToken.length<32)throw new Error('ALIVA_ACCESS_TOKEN must have at least 32 characters');
   // A random UUID is a page capability, scoped to this authenticated service.
   // Never put it in a URL/log. Only a digest and the result survive inference, in RAM.
   const jobs=new Map();
+  // Process-local sequence only. Never log a phone's page capability or model output.
+  let sequence=0;
+  function pageTimer(handwritten){
+    if(!timingLog)return;
+    const run=++sequence, mode=handwritten?'hand':'auto';
+    return (step,model,start,state='ok')=>{
+      const ms=Math.max(0,Math.round(performance.now()-start));
+      const name=/^[A-Za-z0-9._/-]{1,96}$/.test(model)?model:'other';
+      try{timingLog(`ocr_timing run=${run} mode=${mode} step=${step} model=${name} ms=${ms} state=${state}`);}
+      catch{ /* Diagnostics must not interrupt a page. */ }
+    };
+  }
   let uploads=0,controls=0,busy=0,legacy=0,inFlightBytes=0,windowStart=now(),count=0;
   function expire(){
     for(const [id,job] of jobs)if(job.expires<=now())jobs.delete(id);
@@ -108,12 +120,12 @@ export function createServer({accessToken,recognizer,now=Date.now}){
     ++count;
     return true;
   }
-  async function infer(images,asyncPage,handwritten=false){
+  async function infer(images,asyncPage,handwritten=false,timing){
     const bytes=images.reduce((sum,image)=>sum+image.length,0);
     ++busy;++count;inFlightBytes+=bytes;
     if(!asyncPage)++legacy;
     try{
-      const data=await recognizer(images,{asyncPage,handwritten,chargeExtra});
+      const data=await recognizer(images,{asyncPage,handwritten,chargeExtra,timing});
       return {code:200,body:validateResult(data,images.length)};
     }catch(e){
       if(!asyncPage)return {code:502,body:{error:'recognition_failed'}};
@@ -124,6 +136,7 @@ export function createServer({accessToken,recognizer,now=Date.now}){
     }finally{--busy;inFlightBytes-=bytes;if(!asyncPage)--legacy;}
   }
   const server=http.createServer(async(req,res)=>{
+    const requestStarted=performance.now();
     const send=(code,data)=>{
       res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
       res.end(JSON.stringify(data));
@@ -176,8 +189,10 @@ export function createServer({accessToken,recognizer,now=Date.now}){
           if(error||jobs.size>=120)return send(429,{error:error??'try_later'});
           const job={hash,expires:Infinity};
           jobs.set(id,job);
-          const started=now();
-          void infer(images,true,handwritten).then(reply=>{
+          const started=now(), timing=pageTimer(handwritten);
+          timing?.('receive','-',requestStarted);
+          void infer(images,true,handwritten,timing).then(reply=>{
+            timing?.('total','-',requestStarted,reply.code);
             job.reply=reply;
             job.expires=now()+completedLifetime;
             console.info('page',reply.code,reply.body.error??'ok',now()-started,'ms');
@@ -202,6 +217,7 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   const handwritingModel=process.env.LLM_HANDWRITING_MODEL ||
     (new URL(base).hostname==='api.deepinfra.com'?'Qwen/Qwen3.5-397B-A17B':undefined);
   const server=createServer({
+    timingLog:line=>console.info(line),
     accessToken:process.env.ALIVA_ACCESS_TOKEN,
     recognizer:(images,options)=>recognize(images,{
       base,key,model:options.asyncPage?pageModel:model,reasoningEffort,handwritingModel,...options

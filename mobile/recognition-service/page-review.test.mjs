@@ -24,6 +24,38 @@ function provider(...results){
   };
   return {calls,request};
 }
+test('timings report only stages, configured models and durations, including a failed fragment',async t=>{
+  const token='synthetic-access-token-longer-than-32', logs=[];
+  const mock=provider(mixed,hand,{text:'sensitive'},hand,new Error('sensitive'));
+  const server=createServer({accessToken:token,timingLog:line=>logs.push(line),
+    recognizer:(images,opts)=>recognize(images,{...config,...opts},mock.request)});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  for(const handwritten of [false,true]){
+    const pageId=crypto.randomUUID();
+    const post=body=>fetch('http://127.0.0.1:'+server.address().port+'/v1/recognize',
+      {method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+        body:JSON.stringify({pageId,...body})});
+    assert.equal((await post({images:[input],handwritten})).status,202);
+    let response;
+    for(let i=0;i<100;i++){
+      response=await post({action:'status'});
+      if(response.status!==202)break;
+      await new Promise(r=>setTimeout(r,10));
+    }
+    assert.equal(response.status,200);
+    assert.deepEqual((await response.json()).tasks,[]);
+  }
+  const entries=logs.map(line=>{
+    const m=/^ocr_timing run=(\d+) mode=(auto|hand) step=(\w+) model=(print|hand|-) ms=\d+ state=(ok|failed|200)$/.exec(line);
+    assert.ok(m);return m.slice(1).join(' ');
+  });
+  assert.deepEqual(entries,[
+    '1 auto receive - ok','1 auto auto_page print ok','1 auto hand_page hand ok','1 auto crop_1 - ok',
+    '1 auto read_1 hand ok','1 auto total - 200',
+    '2 hand receive - ok','2 hand hand_page hand ok','2 hand crop_1 - ok','2 hand read_1 hand failed','2 hand total - 200'
+  ]);
+});
 test('clear print is one ordinary request, quoted proposals remain available',async()=>{
   const mock=provider(first);
   const r=await recognize([input],config,mock.request);

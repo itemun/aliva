@@ -233,7 +233,7 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
     }
     fun chooseFiles(id:String){
         pickerTarget=id
-        try{picker.launch(arrayOf("application/pdf","image/jpeg","image/png","image/webp"))}
+        try{picker.launch(importTypes.keys.toTypedArray())}
         catch(e:ActivityNotFoundException){
             pickerTarget=null;closeIfEmptyDraft(id)
             error="Не удалось открыть файлы. Попробуйте сделать фото."
@@ -329,7 +329,7 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
     addMenu?.let{owner->AlertDialog(onDismissRequest={addMenu=null},title={Text("Добавить документ")},text={Column(verticalArrangement=Arrangement.spacedBy(12.dp)){
         Primary("Сделать фото"){beginDocument(true,owner)}
         Caption("Добавьте страницы одного документа. Самостоятельные заключения сохраняйте отдельно; затем их можно объединить в обследование.")
-        OutlinedButton({beginDocument(false,owner)},Modifier.fillMaxWidth()){Text("Выбрать страницы: фото или PDF")}
+        OutlinedButton({beginDocument(false,owner)},Modifier.fillMaxWidth()){Text("Выбрать из файлов")}
     }},confirmButton={TextButton({addMenu=null}){Text("Отмена")}})}
     library.tasks.firstOrNull{it.id==resultId && it.done}?.let{task->
         ResultPrompt(task,library.documents,later={resultId=null},

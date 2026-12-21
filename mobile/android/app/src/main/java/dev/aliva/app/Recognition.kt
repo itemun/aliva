@@ -17,7 +17,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
-@Serializable private data class RecognitionRequest(val pageId:String,val action:String?=null,val images:List<String> = emptyList(),val handwritten:Boolean=false)
+@Serializable private data class RecognitionRequest(val pageId:String,val action:String?=null,val images:List<String> = emptyList(),val handwritten:Boolean=false,val sourceText:String?=null)
 
 // Missing classification (including an older server) must not enable proposals.
 internal fun Extraction.checkedForReview(handwritten:Boolean):Extraction{
@@ -80,6 +80,11 @@ class Recognition(private val c:Context){
         }}}
         val bitmap=store.decodePageBitmap(p.filename);return try{encode(bitmap)}finally{bitmap.recycle()}
     }
+    internal fun pageText(page:DocumentPage):String?=when{
+        page.mime.isOffice()->requireNotNull(page.officeText?.takeIf{it.isNotBlank() && it.length<=25000})
+        page.mime=="application/pdf"->c.app().store.pdfText(page)
+        else->null
+    }
     // Freeze the endpoint for this worker, including result acknowledgement.
     private val endpoint by lazy { url }
     private val credential by lazy { token }
@@ -117,13 +122,17 @@ class Recognition(private val c:Context){
             ensureActive()
             val (code,body)=if(upload)uploads.withPermit{
                 onStage(OcrStage.PREPARING)
-                val image=try{pageImage(d,page)}catch(e:Exception){
+                val payload=try{
+                    val text=if(d.ocr?.handwritten==true)null else pageText(page)
+                    if(text!=null)RecognitionRequest(pageId=id,sourceText=text)
+                    else RecognitionRequest(pageId=id,images=listOf(pageImage(d,page)),handwritten=d.ocr?.handwritten==true)
+                }catch(e:Exception){
                     throw PageFailure("Не удалось открыть страницу. Проверьте оригинал или переснимите её.")
                 }
-                if(image.length>5*1024*1024)throw PageFailure("Фото слишком большое. Откройте «Изменить страницы» и переснимите лист.")
+                if(payload.images.any{it.length>5*1024*1024})throw PageFailure("Фото слишком большое. Откройте «Изменить страницы» и переснимите лист.")
                 sent=true
                 onStage(OcrStage.UPLOADING)
-                send(RecognitionRequest(pageId=id,images=listOf(image),handwritten=d.ocr?.handwritten==true))
+                send(payload)
             }else send(poll)
             when(code){
                 200->{

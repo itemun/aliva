@@ -20,6 +20,7 @@ internal enum class OcrStage(val caption:String,val fastPoll:Boolean=false){
     UPLOADING("Отправляем страницу"),
     GENERIC("Распознаём страницу"),
     READING("Читаем страницу"),
+    STRUCTURING("Разбираем текст"),
     HANDWRITING("Проверяем почерк",true),
     FRAGMENT("Сверяем фрагмент",true),
     FIRST("Сверяем фрагмент 1 из 2",true),
@@ -32,6 +33,7 @@ internal fun serverStage(body:String):OcrStage{
     val info=try{json.decodeFromString<ServerProgress>(body)}catch(_:IllegalArgumentException){return OcrStage.GENERIC}
     return when(info.stage){
         "reading"->OcrStage.READING
+        "text"->OcrStage.STRUCTURING
         "handwriting"->OcrStage.HANDWRITING
         "fragment"->when(info.fragment to info.fragments){
             1 to 1 -> OcrStage.FRAGMENT

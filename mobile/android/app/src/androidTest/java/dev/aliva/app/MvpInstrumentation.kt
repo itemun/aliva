@@ -18,10 +18,17 @@ class MvpInstrumentation:Instrumentation(){
     private var dense=false
     private var sparse=false
     private var cloud=false
+    private var formats=false
     private var readingDemo=false
-    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);readingDemo=arguments?.getString("readingDemo")=="true";transfer=arguments?.getString("transfer")=="true";expected=arguments?.getString("migration");sparse=arguments?.getString("sparse")=="true";dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
+    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);formats=arguments?.getString("formats")=="true";readingDemo=arguments?.getString("readingDemo")=="true";transfer=arguments?.getString("transfer")=="true";expected=arguments?.getString("migration");sparse=arguments?.getString("sparse")=="true";dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
     override fun onStart(){
         val result=Bundle()
+        if(formats){
+            try{runBlocking{targetContext.app().store.load();formatChecks(targetContext,true)}
+                result.putString("stream","PASS DOCX, XLSX, mixed PDF, HEIC, encrypted backup\n");finish(Activity.RESULT_OK,result)}
+            catch(t:Throwable){result.putString("stream","FAIL "+t.stackTraceToString());finish(Activity.RESULT_CANCELED,result)}
+            return
+        }
         if(readingDemo){
             try{runBlocking{seedReadingDemo()};result.putString("stream","PASS: synthetic comparison ready\n");finish(Activity.RESULT_OK,result)}
             catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}\n");finish(Activity.RESULT_CANCELED,result)}
@@ -49,6 +56,7 @@ class MvpInstrumentation:Instrumentation(){
         }
         try{runBlocking{
             val c=targetContext;val store=c.app().store;store.load();check(store.ready.value)
+            formatChecks(c)
             progressChecks()
             migrationCheck()
             val file=File(c.cacheDir,"camera/test-document.jpg").apply{parentFile!!.mkdirs()}

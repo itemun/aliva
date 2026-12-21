@@ -25,12 +25,12 @@ import java.time.format.DateTimeFormatter
 fun Document.displayName():String {
     if(!reviewed && !metadataConfirmed && !extraction?.title.isNullOrBlank())return extraction!!.title
     if(name=="Новое исследование" && !metadataConfirmed && !reviewed){
-        val source=if(mime=="application/pdf")"PDF" else "Фото"
+        val source=mime.sourceKind()
         return "$source · "+Instant.ofEpochMilli(created).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("d MMM, HH:mm",Ru))
     }
-    val raw=name.removeSuffix(".jpg").removeSuffix(".jpeg").removeSuffix(".png").removeSuffix(".pdf")
+    val raw=if(name.substringAfterLast('.').lowercase() in importTypes.values+"jpeg")name.substringBeforeLast('.') else name
     return if(raw.matches(Regex("[0-9a-fA-F-]{32,}")) || name.isBlank()) {
-        if(mime=="application/pdf")"PDF-документ" else "Фото документа"
+        when{mime=="application/pdf"->"PDF-документ";mime.isOffice()->"Документ "+mime.sourceKind();else->"Фото документа"}
     } else name
 }
 fun Document.displayDate():String=if(reviewed || metadataConfirmed)date else extraction?.date?.takeIf{it.isNotBlank()} ?: date
@@ -88,14 +88,14 @@ fun Task.whenText():String=due?.let{if(dateOnly)Instant.ofEpochMilli(it).atZone(
                 val scale=640f/maxOf(page.width,page.height)
                 Bitmap.createBitmap((page.width*scale).toInt().coerceAtLeast(1),(page.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.ARGB_8888).also{it.eraseColor(android.graphics.Color.WHITE);page.render(it,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)}
             }}}
-            else store.decodePageBitmap(d.filename,640)
+            else if(d.mime.isOffice())null else store.decodePageBitmap(d.filename,640)
         }.getOrNull()}
     }
     Surface(modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick=onOpen),color=Soft){
         Box(contentAlignment=Alignment.Center){
             val bitmap=preview
             if(bitmap!=null)Image(bitmap.asImageBitmap(),"Открыть оригинал документа",Modifier.fillMaxSize(),contentScale=ContentScale.Fit)
-            else Column(horizontalAlignment=Alignment.CenterHorizontally){Icon(Icons.Outlined.Description,"Открыть оригинал документа",Modifier.size(32.dp),tint=Terra);Text(if(d.mime=="application/pdf")"PDF" else "Фото",color=Terra,style=MaterialTheme.typography.bodySmall)}
+            else Column(horizontalAlignment=Alignment.CenterHorizontally){Icon(Icons.Outlined.Description,"Открыть оригинал документа",Modifier.size(32.dp),tint=Terra);Text(d.mime.sourceKind(),color=Terra,style=MaterialTheme.typography.bodySmall)}
         }
     }
 }

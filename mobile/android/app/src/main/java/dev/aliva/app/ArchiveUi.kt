@@ -150,7 +150,7 @@ private val emptyFilters=ArchiveFilter()
         if(list.isEmpty())item{
             when{
                 pool.isEmpty() && attention->Column{Text("Всё проверено");TextButton(onBack){Text("На главную")}}
-                pool.isEmpty()->Panel{Text("Здесь будут ваши документы");Caption("Добавьте фото или PDF кнопкой «+».")}
+                pool.isEmpty()->Panel{Text("Здесь будут ваши документы");Caption("Добавьте фото, PDF, DOCX или XLSX кнопкой «+».")}
                 else->Column{Text("Ничего не найдено");TextButton({filter=emptyFilters;search=""}){Text("Сбросить поиск и фильтры")}}
             }
         }

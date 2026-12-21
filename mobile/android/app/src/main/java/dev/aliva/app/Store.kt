@@ -20,7 +20,7 @@ import java.util.UUID
 @Serializable data class PageReview(val reason:String,val firstText:String="",val fragments:List<ReadingFragment> = emptyList())
 @Serializable data class PageText(val page:Int,val text:String,val status:String="ok",val detail:PageDetail?=null,
     val review:PageReview?=null,val checkedPrint:Boolean=false,val compared:Boolean=false)
-@Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
+@Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0,val officeText:String?=null)
 @Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
 @Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null,val draftOwner:String="Я",
     val corrections:Map<String,TextCorrection> = emptyMap(),val pendingResult:String?=null)
@@ -132,19 +132,54 @@ class Store(val context:Context) {
         }
         return digest.digest().joinToString(""){"%02x".format(it)}
     }
+    private fun importMime(uri:Uri):String{
+        val resolver=context.contentResolver
+        val type=resolver.getType(uri)?.lowercase()
+        if(type!=null && type in importTypes)return type
+        if(type==null || type=="application/octet-stream" || type=="application/zip"){
+            val ext=resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{
+                if(it.moveToFirst())it.getString(0)?.substringAfterLast('.')?.lowercase() else null
+            }
+            if(ext=="jpeg")return "image/jpeg"
+            importTypes.entries.firstOrNull{it.value==ext}?.let{return it.key}
+        }
+        error("Поддерживаются PDF, DOCX, XLSX, JPEG, PNG, WebP и HEIC/HEIF")
+    }
+    private fun filePages(file:File,mime:String,hash:String):List<DocumentPage>{
+        val office=if(mime.isOffice())try{vault.read(file).use{OfficeReader.read(it,mime)}}
+            catch(e:Exception){throw IllegalArgumentException(e.message?.takeIf{it.startsWith("Слишком сложный") || it.startsWith("В файле нет доступного")} ?:
+                "Не удалось прочитать файл Word или Excel. Проверьте формат и защиту паролем.")} else null
+        val count=when{
+            office!=null->office.size
+            mime=="application/pdf"->descriptor(file.name).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}
+            mime=="image/heic" || mime=="image/heif"->{
+                try{decodePageBitmap(file.name,640).recycle()}catch(e:Exception){
+                    error("Телефон не смог открыть HEIC/HEIF. Выберите копию в JPEG или PNG.")
+                }
+                1
+            }
+            else->{
+                val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true}
+                vault.read(file).use{android.graphics.BitmapFactory.decodeStream(it,null,bounds)}
+                require(bounds.outWidth>0 && bounds.outHeight>0){"Не удалось прочитать фото"};1
+            }
+        }
+        require(count>0){"В файле нет страниц"}
+        return (0 until count).map{DocumentPage(filename=file.name,mime=mime,hash=hash,pdfIndex=it,officeText=office?.get(it))}
+    }
     suspend fun import(uri:Uri,person:String):Document=withContext(Dispatchers.IO) {
         val resolver=context.contentResolver
-        val mime=resolver.getType(uri) ?: "application/octet-stream"
-        require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются PDF, JPEG, PNG и WebP"}
+        val mime=importMime(uri)
         var name="Документ"
         resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())name=it.getString(0) ?: name}
         val directory=vault.documents
-        val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
+        val extension=importTypes.getValue(mime)
         val target=File(directory,"${UUID.randomUUID()}.$extension")
         try {
             val digest=copyOriginal(uri,target)
             // Duplicate check and metadata commit share a lock via change.
-            var document=Document(name=name,filename=target.name,mime=mime,hash=digest,person=person.trim().ifBlank{"Я"})
+            val parts=if(mime.isOffice() || mime=="image/heic" || mime=="image/heif")filePages(target,mime,digest) else emptyList()
+            var document=Document(name=name,filename=target.name,mime=mime,hash=digest,person=person.trim().ifBlank{"Я"},pages=parts)
             change { library ->
                 val duplicate=library.documents.firstOrNull{it.hash==digest && it.person==document.person}
                 if(duplicate!=null){document=duplicate;library}else library.copy(documents=library.documents+document)
@@ -253,16 +288,13 @@ class Store(val context:Context) {
     private fun revised(d:Document,pages:List<DocumentPage>):Document=d.copy(
         corrections=d.corrections.filterKeys{key->pages.any{it.id==key} || key==LEGACY_TEXT},pages=pages,filename=pages.firstOrNull()?.filename.orEmpty(),mime=pages.firstOrNull()?.mime ?: "image/jpeg",hash=pages.firstOrNull()?.hash.orEmpty(),revision=d.revision+1,ocr=null,ocrState="",ocrJobId=null,ocrError="")
     suspend fun addPages(id:String,uri:Uri,replaceId:String?=null,approvedDuplicate:String?=null)=withContext(Dispatchers.IO){
-        val resolver=context.contentResolver;val mime=resolver.getType(uri) ?: ""
-        require(mime in setOf("application/pdf","image/jpeg","image/png","image/webp")){"Поддерживаются фото JPEG, PNG, WebP и PDF"}
-        val extension=when(mime){"application/pdf"->"pdf";"image/png"->"png";"image/webp"->"webp";else->"jpg"}
+        val mime=importMime(uri)
+        val extension=importTypes.getValue(mime)
         val file=vault.original("${UUID.randomUUID()}.$extension")
         try{
             val hash=copyOriginal(uri,file)
-            val count=if(mime=="application/pdf")descriptor(file.name).use{fd->android.graphics.pdf.PdfRenderer(fd).use{it.pageCount}}else{
-                val bounds=android.graphics.BitmapFactory.Options().apply{inJustDecodeBounds=true};vault.read(file).use{android.graphics.BitmapFactory.decodeStream(it,null,bounds)}
-                require(bounds.outWidth>0 && bounds.outHeight>0){"Не удалось прочитать фото"};1
-            }
+            val added=filePages(file,mime,hash)
+            val count=added.size
             var removed:String?=null
             change{library->
                 val d=library.documents.firstOrNull{it.id==id} ?: error("Черновик не найден")
@@ -276,7 +308,6 @@ class Store(val context:Context) {
                         (other.hash==hash || other.pages.any{it.hash==hash})}
                     if(match!=null)throw DuplicateOriginal(match,hash)
                 }
-                val added=(0 until count).map{DocumentPage(filename=file.name,mime=mime,hash=hash,pdfIndex=it)}
                 if(replacement!=null){removed=current[replacement].filename;current[replacement]=added.single()}else current.addAll(added)
                 library.copy(documents=library.documents.map{if(it.id==id)revised(d,current)else it})
             }

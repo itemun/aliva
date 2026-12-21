@@ -158,3 +158,42 @@ test('keep both follow-ups in one quote, dropping only the same date',()=>{
  assert.deepEqual(validateResult({...raw,pages:[{page:1,text:evidence,status:'ok'}],tasks},1).tasks.map(t=>t.date),expected);
  assert.deepEqual(validateResult({...legacyResult,text:evidence,tasks}).tasks.map(t=>t.date),expected);
 });
+
+test('native text is immutable, only metadata is generated, and evidence must refer to the selected part',async t=>{
+  const pageId=crypto.randomUUID();
+  const sourceText='Лист «Анализы»\nA1 = Железо | B1 = 7,04 мкмоль/л\n'+legacyResult.text;
+  let calls=0;
+  const post=await pageAPI(t,(images,options)=>recognize(images,{...options,model:'cheap',base:'https://example.test',key:'test'},async(_,req)=>{
+    const body=JSON.parse(req.body);
+    calls++;
+    assert.equal(body.model,'cheap');
+    assert.equal(body.store,false);
+    assert.equal(body.messages[1].content,sourceText);
+    assert.equal(body.response_format.json_schema.schema.properties.pages,undefined);
+    const data={...raw,pages:[{text:'70,4'}],tasks:[...raw.tasks,{...raw.tasks[0],evidence:'Выдуманный визит'}]};
+    return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify(data)}}]})};
+  }));
+  const submit={pageId,images:[],sourceText,handwritten:false};
+  assert.deepEqual(await post(submit),[202,{status:'running',stage:'text'}]);
+  const [code,value]=await post({pageId,action:'status'});
+  assert.equal(code,200);
+  assert.deepEqual(value.pages,[{page:1,text:sourceText,status:'ok',checkedPrint:true}]);
+  assert.deepEqual(value.tasks,raw.tasks);
+  assert.deepEqual(await post(submit),[200,value]);
+  assert.equal((await post({...submit,sourceText:'Другой лист'}))[0],409);
+  assert.equal((await post({pageId,images:[image]}))[0],409);
+  assert.equal(calls,1);
+  assert.equal((await post({pageId,action:'ack'}))[0],200);
+  assert.equal((await post({pageId,action:'status'}))[0],410);
+});
+test('text requires an authenticated page with exactly one bounded input',async t=>{
+  let calls=0;
+  const post=await pageAPI(t,()=>{calls++;return result});
+  const valid={pageId:crypto.randomUUID(),sourceText:'Текст'};
+  assert.equal((await post(valid,'not-valid'))[0],401);
+  for(const delta of [{action:'status'},{images:[image]},{handwritten:true},{pageId:undefined},
+      {sourceText:' \n'},{sourceText:1},{sourceText:'a\0b'},{sourceText:'a'.repeat(25001)}]){
+    assert.equal((await post({...valid,...delta}))[0],400);
+  }
+  assert.equal(calls,0);
+});

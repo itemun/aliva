@@ -11,8 +11,8 @@ android {
         applicationId = "dev.aliva.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "0.1.13"
+        versionCode = 15
+        versionName = "0.1.14-ocr.1"
         testInstrumentationRunner = "dev.aliva.app.MvpInstrumentation"
     }
     buildFeatures { compose = true; buildConfig = true }

@@ -14,7 +14,8 @@ data class OcrProgress(
     val done:List<Extraction> = emptyList(),
     val requestId:String? = null, // 0.1.9: one key for the next page of an ordered prefix
     val selected:List<Int> = emptyList(),
-    val requestIds:Map<Int,String> = emptyMap()
+    val requestIds:Map<Int,String> = emptyMap(),
+    val handwritten:Boolean=false
 ) {
     val label get()="Готово: ${done.size} из $total"
     val pending get()=selected.filter{it in requestIds}
@@ -35,7 +36,9 @@ data class OcrProgress(
 
     fun append(number:Int,page:Extraction):OcrProgress{
         require(number in requestIds && page.pages.singleOrNull()?.page==1)
-        val saved=page.copy(text="",pages=listOf(page.pages.single().copy(page=number,detail=null)))
+        val source=page.pages.single()
+        val saved=page.copy(text="",pages=listOf(source.copy(page=number,detail=null,compared=false)),
+            tasks=if(source.review!=null)emptyList() else page.tasks,summary=if(source.review!=null)"" else page.summary)
         return copy(done=(done+saved).sortedBy{it.pages.single().page},requestIds=requestIds-number)
     }
 
@@ -54,7 +57,8 @@ data class OcrProgress(
                     pages=listOf(page),tasks=info.tasks)
             }
         }
-        val ordered=(old+done).sortedBy{it.pages.single().page}
+        val ordered=(old+done).map{if(it.pages.single().review!=null)it.copy(tasks=emptyList(),summary="")else it}
+            .sortedBy{it.pages.single().page}
         val pages=ordered.map{e->e.pages.single().copy(detail=PageDetail(e.title,e.date,e.category,e.summary,e.tasks))}
         val readable=ordered.filter{it.pages.single().status!="unreadable"}
         val first=readable.firstOrNull() ?: ordered.first()
@@ -72,14 +76,16 @@ data class OcrProgress(
 
     companion object{
         private fun newKey()=UUID.randomUUID().toString()
-        fun start(revision:Int,count:Int,selection:Set<Int>?,previous:OcrProgress?):OcrProgress{
+        fun start(revision:Int,count:Int,selection:Set<Int>?,previous:OcrProgress?,handwritten:Boolean?=null):OcrProgress{
             val saved=previous?.done.orEmpty()
             val ready=saved.map{it.pages.single().page}.toSet()
             val requested=selection ?: previous?.selected?.toSet() ?: (1..count).toSet()
             val numbers=(requested+ready).sorted()
             require(numbers.isNotEmpty() && numbers.first()>=1 && numbers.last()<=count){"Выберите страницы документа"}
-            return OcrProgress(revision,numbers.size,done=saved,selected=numbers,
-                requestIds=numbers.filterNot{it in ready}.associateWith{previous?.requestIds?.get(it) ?: newKey()})
+            val mode=handwritten ?: previous?.handwritten ?: false
+            return OcrProgress(revision,numbers.size,done=saved,selected=numbers,handwritten=mode,
+                requestIds=numbers.filterNot{it in ready}.associateWith{
+                    previous?.takeIf{it.handwritten==mode}?.requestIds?.get(it) ?: newKey()})
         }
     }
 }

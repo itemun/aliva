@@ -18,7 +18,7 @@ private val inferenceSlots=Semaphore(OCR_PARALLELISM)
 
 object RecognitionWork {
     private val scheduling=Mutex()
-    suspend fun enqueue(c:Context,d:Document,selection:Set<Int>?=null)=withContext(Dispatchers.IO){
+    suspend fun enqueue(c:Context,d:Document,selection:Set<Int>?=null,handwritten:Boolean?=null)=withContext(Dispatchers.IO){
         scheduling.withLock {
             if(selection?.isEmpty()!=true)check(Recognition(c).configured){"Сначала подключите распознавание в настройках. Документ сохранён."}
             val store=c.app().store
@@ -27,7 +27,7 @@ object RecognitionWork {
             // The final WorkRequest stays BLOCKED until all predecessors have completed.
             // Its UUID identifies the entire run, including across process restarts.
             val job=UUID.randomUUID()
-            store.beginOcr(d.id,job.toString(),d.revision,selection)
+            store.beginOcr(d.id,job.toString(),d.revision,selection,handwritten)
             try{
                 val progress=store.state.value.documents.first{it.id==d.id}.ocr!!
                 // Small WorkData even for long PDFs. A checkpointed last batch can need only assembly.

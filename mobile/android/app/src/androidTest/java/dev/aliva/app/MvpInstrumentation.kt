@@ -17,9 +17,15 @@ class MvpInstrumentation:Instrumentation(){
     private var dense=false
     private var sparse=false
     private var cloud=false
-    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);transfer=arguments?.getString("transfer")=="true";expected=arguments?.getString("migration");sparse=arguments?.getString("sparse")=="true";dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
+    private var readingDemo=false
+    override fun onCreate(arguments:Bundle?){super.onCreate(arguments);readingDemo=arguments?.getString("readingDemo")=="true";transfer=arguments?.getString("transfer")=="true";expected=arguments?.getString("migration");sparse=arguments?.getString("sparse")=="true";dense=arguments?.getString("dense")=="true";cloud=arguments?.getString("cloud")=="true";start()}
     override fun onStart(){
         val result=Bundle()
+        if(readingDemo){
+            try{runBlocking{seedReadingDemo()};result.putString("stream","PASS: synthetic comparison ready\n");finish(Activity.RESULT_OK,result)}
+            catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}\n");finish(Activity.RESULT_CANCELED,result)}
+            return
+        }
         if(transfer){
             try{runBlocking{transferCheck()};result.putString("stream","PASS: restored synthetic 500/50/50 on another device with a new vault key\\n");finish(Activity.RESULT_OK,result)}
             catch(t:Throwable){result.putString("stream","FAIL transfer: ${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
@@ -55,6 +61,7 @@ class MvpInstrumentation:Instrumentation(){
             check(store.pageCount(Document(name="Empty draft",filename="",mime="image/jpeg",hash="",draft=true))==0)
             val inherited=store.createDraft("Family Test")
             check(inherited.person=="Family Test" && store.discardEmptyDraft(inherited.id))
+            readingChecks(store,first)
             release112Checks(store,first)
             release111Checks(store,first)
             val abandoned=store.createDraft()
@@ -330,6 +337,93 @@ class MvpInstrumentation:Instrumentation(){
             result.putString("stream","PASS: 0.1.13 migration, faults, low space, tamper, PIN, timeout, backup passwords, legacy ZIP, encrypted originals; 0.1.12 corrections, filtering, repeat calendar, multiple alerts, advance alarm, recommendation reminders, result flows; 0.1.11 dates, ownership safeguards, duplicate import, month, settings; 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
+    // Opt-in visual QA on an isolated emulator with the synthetic regression profile.
+    private suspend fun seedReadingDemo(){
+        val c=targetContext
+        check(LocalAccount(c).verify("test-user","test-password-123"))
+        val store=c.app().store
+        store.load()
+        val file=File(c.cacheDir,"camera/review-demo.jpg").apply{parentFile!!.mkdirs()}
+        val image=Bitmap.createBitmap(900,1200,Bitmap.Config.ARGB_8888)
+        try{
+            val canvas=android.graphics.Canvas(image)
+            canvas.drawColor(android.graphics.Color.WHITE)
+            val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply{textSize=55f}
+            canvas.drawText("Тестовый документ",60f,110f,paint)
+            paint.color=android.graphics.Color.BLUE
+            paint.textSkewX=-0.2f
+            canvas.drawText("Контроль 12 января",65f,585f,paint)
+            file.outputStream().use{image.compress(Bitmap.CompressFormat.JPEG,90,it)}
+            val doc=store.import(FileProvider.getUriForFile(c,"${c.packageName}.files",file),"Тест сверки")
+            val review=PageReview("handwriting","Контроль 11 января",
+                listOf(ReadingFragment(listOf(20,375,945,570),"Контроль 10 января","Контроль 12 января")))
+            store.saveExtraction(doc.id,Extraction(title="Тест сверки",pages=listOf(
+                PageText(1,"Контроль 10 января","partial",review=review))))
+        }finally{image.recycle();file.delete()}
+    }
+
+    private suspend fun readingChecks(store:Store,first:Document){
+        val initial=store.state.value
+        val fragment=ReadingFragment(listOf(0,200,1000,700),"Контроль 10","Контроль 12")
+        val review=PageReview("handwriting","Контроль 11",listOf(fragment))
+        val source=store.pages(first).single()
+        val bitmap=store.renderOriginal(source)
+        val crop=checkNotNull(fragment.crop(bitmap))
+        check(crop.width==20 && crop.height==10)
+        check(fragment.copy(box=listOf(-1,200,1000,700)).crop(bitmap)==null)
+        crop.recycle();bitmap.recycle()
+        check(differingLines("A\nСтрока 12\nA","A\nСтрока 10")==listOf("Строка 12","A"))
+        check(differingLines("10\n12","12\n10")==listOf("10","12"))
+        val span=emphasizeChange("Контроль 12 января","Контроль 10 января").spanStyles.single()
+        check(span.start==9 && span.end==11)
+        val task=SuggestedTask("Контроль",evidence="Контроль 10",sourcePage=1)
+        val printed=Extraction(title="Synthetic",summary="Печать",tasks=listOf(task),
+            pages=listOf(PageText(1,"Контроль 10",checkedPrint=true)))
+        val unsafe=printed.copy(pages=listOf(printed.pages.single().copy(review=review,compared=true)))
+        check(printed.checkedForReview(false).tasks.size==1)
+        check(printed.checkedForReview(true).tasks.isEmpty())
+        val old=json.decodeFromString<PageText>("""{"page":1,"text":"Контроль 10"}""")
+        check(printed.copy(pages=listOf(old)).checkedForReview(false).tasks.isEmpty())
+        val safe=unsafe.checkedForReview(false)
+        check(safe.tasks.isEmpty() && safe.summary.isEmpty() && !safe.pages.single().compared)
+        val start=OcrProgress.start(0,3,setOf(2,3),null,true)
+        val pending=start.append(2,unsafe)
+        check(pending.done.single().tasks.isEmpty())
+        val resumed=OcrProgress.start(0,3,null,pending)
+        check(resumed.handwritten && resumed.requestIds==pending.requestIds)
+        val changed=OcrProgress.start(0,3,null,pending,false)
+        check(changed.requestIds[3]!=pending.requestIds[3] && changed.done==pending.done)
+        val combined=changed.append(3,printed).combine()
+        check(combined.tasks.single().sourcePage==3 && combined.pages.first().review==review)
+        val doc=first.copy(id="synthetic-review",pages=listOf(source,source.copy(id="b"),source.copy(id="c")),extraction=combined)
+        fun current()=store.state.value.documents.first{it.id==doc.id}
+        try{
+            store.change{it.copy(documents=it.documents+doc)}
+            val page=combined.pages.first()
+            check(doc.needsReview(page))
+            val obsolete=SuggestedTask("Old suggestion",evidence="Контроль 10",sourcePage=2)
+            val injected=combined.copy(tasks=combined.tasks+obsolete+obsolete.copy(sourcePage=null))
+            check(injected.allowedSuggestions()==combined.tasks)
+            val invalid=Task(title=obsolete.title,documentId=doc.id,person=doc.person,
+                evidence=obsolete.evidence,suggestionId=obsolete.key())
+            check(runCatching{store.saveTask(invalid)}.isFailure)
+            check(runCatching{store.confirm(doc.id,doc.name,"",doc.person,doc.category,listOf(invalid))}.isFailure)
+            store.compareReading(doc,page,"Контроль 12")
+            val disk=Store(targetContext);disk.load()
+            val restored=disk.state.value.documents.first{it.id==doc.id}
+            check(!restored.needsReview(restored.extraction!!.pages.first()))
+            check(restored.transcript().first().text=="Контроль 12" && restored.corrections["b"]?.original=="Контроль 10")
+            check(disk.state.value.tasks==initial.tasks && restored.extraction.tasks.single().sourcePage==3)
+            check(runCatching{store.compareReading(doc,page,"Late edit")}.isFailure)
+            val sparse=OcrProgress.start(0,3,setOf(3),null).append(3,printed).combine(restored.extraction)
+            check(sparse.pages.first().compared && sparse.tasks.single().sourcePage==3)
+            store.correctText(doc.id,0,"b","Контроль 12","Контроль 13")
+            check(current().needsReview(current().extraction!!.pages.first()))
+            store.movePage(doc.id,"b",-1)
+            check(runCatching{store.compareReading(doc,page,"Moved")}.isFailure)
+        }finally{store.change{initial}}
+    }
+
     private suspend fun release112Checks(store:Store,first:Document){
         val initial=store.state.value
         val now=System.currentTimeMillis()

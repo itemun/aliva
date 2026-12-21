@@ -206,6 +206,17 @@ internal fun DocumentPage.sharesPdf(pages:List<DocumentPage>)=
     }}
 }
 
+internal fun Store.renderOriginal(p:DocumentPage):Bitmap{
+    if(p.mime!="application/pdf")return decodePageBitmap(p.filename,2200)
+    return descriptor(p.filename).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
+        val scale=2200f/maxOf(page.width,page.height)
+        Bitmap.createBitmap((page.width*scale).toInt().coerceAtLeast(1),(page.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.ARGB_8888).also{
+            it.eraseColor(android.graphics.Color.WHITE)
+            page.render(it,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+        }
+    }}}
+}
+
 @Composable fun PagesViewer(d:Document,start:Int,onClose:()->Unit){
     val c=LocalContext.current
     var pages by remember(d.id,d.revision){mutableStateOf(d.pages)}
@@ -219,11 +230,7 @@ internal fun DocumentPage.sharesPdf(pages:List<DocumentPage>)=
     LaunchedEffect(d.id,d.revision){try{pages=withContext(Dispatchers.IO){c.app().store.pages(d)}}catch(e:Exception){failure="Не удалось открыть оригинал"}}
     LaunchedEffect(pages,index){if(pages.isEmpty())return@LaunchedEffect;bitmap=null;failure=null;pages.getOrNull(index)?.let{p->
         bitmap=withContext(Dispatchers.IO){runCatching{
-            val store=c.app().store
-            if(p.mime=="application/pdf")store.descriptor(p.filename).use{fd->PdfRenderer(fd).use{pdf->pdf.openPage(p.pdfIndex).use{page->
-                val scale=2200f/maxOf(page.width,page.height);Bitmap.createBitmap((page.width*scale).toInt().coerceAtLeast(1),(page.height*scale).toInt().coerceAtLeast(1),Bitmap.Config.ARGB_8888).also{it.eraseColor(android.graphics.Color.WHITE);page.render(it,null,null,PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)}
-            }}}
-            else store.decodePageBitmap(p.filename,2200)
+            c.app().store.renderOriginal(p)
         }.getOrNull()}
         if(bitmap==null)failure="Не удалось прочитать страницу ${index+1}"
     }}
@@ -257,7 +264,7 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
     return (all-ready).ifEmpty{all}
 }
 
-@Composable fun RecognitionSelection(d:Document,onClose:()->Unit,onStart:(Set<Int>)->Unit){
+@Composable fun RecognitionSelection(d:Document,onClose:()->Unit,onStart:(Set<Int>,Boolean)->Unit){
     val store=LocalContext.current.app().store
     var pages by remember(d.id,d.revision){mutableStateOf(d.pages)}
     var error by remember{mutableStateOf(false)}
@@ -266,6 +273,7 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
         catch(e:Exception){error=true}
     }
     val progress=remember(d.ocr){d.ocr?.upgraded()}
+    var handwritten by rememberSaveable(d.id,d.revision){mutableStateOf(progress?.handwritten==true)}
     val ready=remember(progress){progress?.done.orEmpty().map{it.pages.single().page}.toSet()}
     val previous=d.extraction?.takeUnless{d.stale()}
     val known=remember(previous){previous?.pages.orEmpty().associateBy{it.page}}
@@ -296,7 +304,17 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
                             Caption("Отправим в облако только выбранные страницы. Оригинал останется на телефоне.")
                             if(ready.isNotEmpty())Caption("Уже готово: ${ready.size}. Эти страницы повторно не отправим.")
                             if(known.isNotEmpty())Caption("Повторное распознавание обновит ответ модели. Ваши исправления сохранятся.")
-                            if(chosen.size>60)Caption("После 60 запросов за час возможна пауза. Aliva продолжит автоматически.")
+                            if(chosen.isNotEmpty()){
+                                Row(Modifier.fillMaxWidth().toggleable(handwritten,role=Role.Checkbox){handwritten=it}
+                                    .heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
+                                    Checkbox(handwritten,null)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("Все выбранные страницы с почерком",style=MaterialTheme.typography.bodyMedium)
+                                }
+                                Caption(if(handwritten)"Сразу проверим почерк. Задачи можно будет ввести после сверки."
+                                    else "Определим почерк на каждом листе. Сложные фрагменты проверим повторно в облаке.")
+                            }
+                            if(chosen.size>15)Caption("После 60 запросов за час возможна пауза. Aliva продолжит автоматически.")
                         }
                         itemsIndexed(pages,key={_,page->page.id}){index,page->
                             val n=index+1
@@ -324,7 +342,7 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
                         chosen.isEmpty() && ready.isNotEmpty()->"Сохранить готовые страницы"
                         progress!=null->"Продолжить"
                         else->"Распознать"
-                    },chosen.isNotEmpty() || ready.isNotEmpty()){onStart(chosen)}
+                    },chosen.isNotEmpty() || ready.isNotEmpty()){onStart(chosen,handwritten)}
                 }
             }
         }

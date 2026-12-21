@@ -31,7 +31,8 @@ data class TranscriptPage(val key:String,val number:Int,val machine:String,val c
 }
 
 private fun Document.pageKey(n:Int)=pages.getOrNull(n-1)?.id ?: "$id-page-${n-1}"
-fun Document.needsReview(p:PageText)=p.status!="ok" && (stale() || pageKey(p.page) !in corrections)
+fun Document.needsReview(p:PageText)=if(p.review!=null) stale() || !p.compared
+    else p.status!="ok" && (stale() || pageKey(p.page) !in corrections)
 
 // Bind edits to originals, never to the position of a page in the OCR selection.
 fun Document.transcript():List<TranscriptPage>{

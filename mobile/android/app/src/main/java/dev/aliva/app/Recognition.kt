@@ -17,7 +17,17 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
-@Serializable private data class RecognitionRequest(val pageId:String,val action:String?=null,val images:List<String> = emptyList())
+@Serializable private data class RecognitionRequest(val pageId:String,val action:String?=null,val images:List<String> = emptyList(),val handwritten:Boolean=false)
+
+// Missing classification (including an older server) must not enable proposals.
+internal fun Extraction.checkedForReview(handwritten:Boolean):Extraction{
+    val p=pages.single().copy(compared=false,detail=null)
+    if(!handwritten && p.checkedPrint && p.review==null && p.status=="ok" &&
+        p.text.isNotBlank() && !p.text.contains("[неразборчиво]"))return copy(pages=listOf(p))
+    val review=p.review ?: PageReview("unavailable")
+    val safe=p.copy(review=review,checkedPrint=false,status=if(p.status=="ok")"partial" else p.status)
+    return copy(tasks=emptyList(),summary="",pages=listOf(safe))
+}
 class Recognition(private val c:Context){
     private val prefs=c.getSharedPreferences("aliva-recognition",Context.MODE_PRIVATE)
     init {
@@ -109,7 +119,7 @@ class Recognition(private val c:Context){
                 }
                 if(image.length>5*1024*1024)throw PageFailure("Фото слишком большое. Откройте «Изменить страницы» и переснимите лист.")
                 sent=true
-                send(RecognitionRequest(pageId=id,images=listOf(image)))
+                send(RecognitionRequest(pageId=id,images=listOf(image),handwritten=d.ocr?.handwritten==true))
             }else send(poll)
             when(code){
                 200->{
@@ -120,7 +130,7 @@ class Recognition(private val c:Context){
                     if(p?.page!=1 || p.status !in listOf("ok","partial","unreadable") ||
                         result.tasks.any{it.sourcePage!=null && it.sourcePage!=1})
                         throw PageFailure("Сервер вернул неполную страницу.",renew=true)
-                    return@withContext result
+                    return@withContext result.checkedForReview(d.ocr?.handwritten==true)
                 }
                 202->{upload=false;delay(3000)}
                 400,404->{

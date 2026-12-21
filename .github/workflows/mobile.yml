@@ -25,7 +25,9 @@ jobs:
           package-manager-cache: false
       - name: Test recognition service without cloud requests
         working-directory: mobile/recognition-service
-        run: npm test
+        run: |
+          npm ci
+          npm test
       - name: Build Android and run lint
         working-directory: mobile/android
         run: |

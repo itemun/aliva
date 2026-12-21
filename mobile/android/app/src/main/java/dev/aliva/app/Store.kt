@@ -16,7 +16,10 @@ import java.security.MessageDigest
 import java.util.UUID
 
 @Serializable data class SuggestedTask(val title:String, val date:String?=null, val evidence:String="",val sourcePage:Int?=null,val identity:String?=null)
-@Serializable data class PageText(val page:Int,val text:String,val status:String="ok",val detail:PageDetail?=null)
+@Serializable data class ReadingFragment(val box:List<Int>,val quote:String="",val alternative:String="")
+@Serializable data class PageReview(val reason:String,val firstText:String="",val fragments:List<ReadingFragment> = emptyList())
+@Serializable data class PageText(val page:Int,val text:String,val status:String="ok",val detail:PageDetail?=null,
+    val review:PageReview?=null,val checkedPrint:Boolean=false,val compared:Boolean=false)
 @Serializable data class DocumentPage(val id:String=UUID.randomUUID().toString(),val filename:String,val mime:String,val hash:String,val pdfIndex:Int=0)
 @Serializable data class Extraction(val title:String="", val date:String?=null, val category:String="Другое", val summary:String="", val text:String="", val tasks:List<SuggestedTask> = emptyList(),val pages:List<PageText> = emptyList())
 @Serializable data class Document(val id:String=UUID.randomUUID().toString(),val name:String,val filename:String,val mime:String,val hash:String,val person:String="Я",val date:String="",val category:String="Другое",val created:Long=System.currentTimeMillis(),val extraction:Extraction?=null,val reviewed:Boolean=false,val groupId:String?=null,val pages:List<DocumentPage> = emptyList(),val draft:Boolean=false,val revision:Int=0,val recognizedRevision:Int=0,val metadataConfirmed:Boolean=false,val ocrState:String="",val ocrJobId:String?=null,val ocrError:String="",val resultForTaskId:String?=null,val ocr:OcrProgress?=null,val draftOwner:String="Я",
@@ -27,6 +30,19 @@ import java.util.UUID
     val completedAt:Long?=null)
 @Serializable data class ExamGroup(val id:String=UUID.randomUUID().toString(),val name:String,val person:String="Я",val date:String="")
 @Serializable data class Library(val documents:List<Document> = emptyList(),val tasks:List<Task> = emptyList(),val groups:List<ExamGroup> = emptyList())
+internal fun Extraction.allowedSuggestions():List<SuggestedTask>{
+    if(pages.none{it.review!=null})return tasks
+    val printed=pages.filter{it.review==null && it.status=="ok"}.map{it.page}.toSet()
+    return tasks.filter{it.sourcePage in printed}
+}
+private fun Document.checkNewSuggestion(task:Task){
+    val key=task.suggestionId ?: return // manual entry
+    val e=extraction ?: return
+    if(e.pages.none{it.review!=null})return
+    check(!stale() && !ocrBusy() && e.allowedSuggestions().separateVisits().any{it.key()==key && it.evidence==task.evidence}){
+        "Результат изменился. Сверьте страницу с оригиналом."
+    }
+}
 fun Document.hasDraftContent(name:String=this.name,person:String=this.person)=
     pages.isNotEmpty() || filename.isNotBlank() || (name.isNotBlank() && name.trim()!="Новое исследование") ||
         person.trim()!=draftOwner || date.isNotBlank() || extraction!=null || groupId!=null || resultForTaskId!=null || reviewed || metadataConfirmed
@@ -162,6 +178,7 @@ class Store(val context:Context) {
                 if(source!=null && saved.suggestionId==null)saved=saved.copy(suggestionId=source.key())
             }
             require(saved.documentId==null || library.documents.any{it.id==saved.documentId && it.person==saved.person}){"Документ-основание больше недоступен"}
+            if(previous==null)library.documents.firstOrNull{it.id==saved.documentId}?.checkNewSuggestion(saved)
             val duplicate=if(previous==null && saved.suggestionId!=null)library.tasks.firstOrNull{it.documentId==saved.documentId && it.suggestionId==saved.suggestionId} else null
             if(duplicate!=null){saved=duplicate;library}else library.copy(tasks=library.tasks.filterNot{it.id==saved.id}+saved)
         }
@@ -189,7 +206,7 @@ class Store(val context:Context) {
             check(expectedRevision==null || d.revision==expectedRevision){"Страницы изменились. Запустите распознавание ещё раз."}
             // A repeated quote can contain several visits. Never borrow another date's identity.
             val remaining=d.extraction?.tasks.orEmpty().separateVisits().toMutableList()
-            val tasks=e.tasks.map{n->
+            val tasks=e.allowedSuggestions().map{n->
                 val candidates=remaining.filter{it.date==n.date && it.evidence.trim()==n.evidence.trim()}
                 val old=candidates.firstOrNull{it.title==n.title} ?: candidates.singleOrNull()?.takeIf{
                     e.tasks.count{next->next.date==n.date && next.evidence.trim()==n.evidence.trim()}==1
@@ -313,6 +330,7 @@ class Store(val context:Context) {
             tasks.forEach{n->
                 val duplicate=accepted.any{it.documentId==id && (n.suggestionId!=null && it.suggestionId==n.suggestionId || it.matchesLegacy(n.title,n.evidence,n.due))}
                 if(!duplicate){
+                    old.checkNewSuggestion(n)
                     n.validatePlan(System.currentTimeMillis())
                     accepted+=n.copy(documentId=id,person=person);count++
                 }
@@ -344,7 +362,26 @@ class Store(val context:Context) {
                 require(value.isNotBlank()){"Введите текст или вернитесь к распознанному варианту"}
                 d.corrections+(key to TextCorrection(value,d.corrections[key]?.original ?: page.machine))
             }
-            lib.copy(documents=lib.documents.map{if(it.id==id)d.copy(corrections=edits)else it})
+            val updated=d.extraction?.let{e->e.copy(pages=e.pages.map{
+                if(it.page==page.number && it.review!=null)it.copy(compared=false) else it
+            })}
+            lib.copy(documents=lib.documents.map{if(it.id==id)d.copy(corrections=edits,extraction=updated)else it})
+        }
+    }
+    suspend fun compareReading(document:Document,page:PageText,edited:String){
+        change{lib->
+            val d=lib.documents.first{it.id==document.id}
+            val e=checkNotNull(d.extraction)
+            check(!d.stale() && !d.ocrBusy() && d.revision==document.revision &&
+                page.review!=null && page in e.pages && document.corrections==d.corrections){
+                "Распознавание изменилось. Сверьте страницу заново."
+            }
+            val current=d.transcript().first{it.number==page.page}
+            require(edited.isNotBlank() && edited.length<=100000){"Проверьте текст страницы"}
+            val edits=if(edited==current.text)d.corrections else d.corrections+
+                (current.key to TextCorrection(edited,current.correction?.original ?: current.machine))
+            val checked=e.copy(pages=e.pages.map{if(it.page==page.page)it.copy(compared=true) else it})
+            lib.copy(documents=lib.documents.map{if(it.id==d.id)d.copy(extraction=checked,corrections=edits)else it})
         }
     }
     suspend fun setOcrState(id:String,jobId:String,state:String,message:String="",renew:Set<Int> = emptySet()){
@@ -355,13 +392,13 @@ class Store(val context:Context) {
             )
         })}
     }
-    suspend fun beginOcr(id:String,jobId:String,revision:Int?=null,selection:Set<Int>?=null){
+    suspend fun beginOcr(id:String,jobId:String,revision:Int?=null,selection:Set<Int>?=null,handwritten:Boolean?=null){
         change{library->
             val d=library.documents.first{it.id==id}
             require(revision==null || d.revision==revision){"Страницы изменились. Подтвердите отправку ещё раз."}
             val total=pageCount(d)
             val prev=d.ocr?.takeIf{it.revision==d.revision}?.upgraded()
-            val progress=OcrProgress.start(d.revision,total,selection,prev)
+            val progress=OcrProgress.start(d.revision,total,selection,prev,handwritten)
             library.copy(documents=library.documents.map{if(it.id!=id)it else d.copy(ocr=progress,ocrState="queued",ocrJobId=jobId,ocrError="")})
         }
     }

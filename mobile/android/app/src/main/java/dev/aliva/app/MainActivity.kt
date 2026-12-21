@@ -324,10 +324,10 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
         dismissButton={TextButton({needSettings=false}){Text("Позже")}})
     if(viewer!=null && current!=null)PagesViewer(current,viewer!!){viewer=null}
     current?.takeIf{it.id==cloudConfirm && !it.ocrBusy()}?.let{doc->
-        RecognitionSelection(doc,onClose={cloudConfirm=null}){selection->
+        RecognitionSelection(doc,onClose={cloudConfirm=null}){selection,handwritten->
             cloudConfirm=null
             if(selection.isNotEmpty() && !Recognition(c).configured)needSettings=true
-            else runAction{RecognitionWork.enqueue(c,doc,selection)}
+            else runAction{RecognitionWork.enqueue(c,doc,selection,handwritten)}
         }
     }
     remove?.let{doc->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить документ?")},text={Text("Оригинал и распознанные данные будут удалены с телефона. Связанные задачи останутся без вложения.")},confirmButton={TextButton({remove=null;if(demo)documentId=null else runAction{RecognitionWork.cancel(c,doc);store.deleteDocument(doc);documentId=null;editingPages=false}}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}
@@ -450,6 +450,7 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
         d.stale()->{Caption("Страницы изменились. Ниже — прежний результат распознавания. Созданные задачи сохранены.");Primary("Обновить распознавание",onClick=onRecognize)}
         d.extraction==null->{Primary("Распознать документ",onClick=onRecognize);Caption("Aliva предложит название, дату и задачи из рекомендаций в документе.")}
         else->{
+            if(editable)ReadingChecks(d,onTask)
             Eyebrow(if(d.reviewed)"Реквизиты подтверждены" else "Проверьте распознанные данные")
             if(d.extraction.summary.isNotBlank()){
                 val summary=d.extraction.summary
@@ -471,16 +472,19 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
     }
     d.extraction?.let{e->
         if(!recognizing && d.ocrState!="failed" && e.pages.any{d.needsReview(it)})Panel{
-            Text("Распознано не полностью",color=Terra)
-            Caption("Проверьте страницы: "+e.pages.filter{d.needsReview(it)}.joinToString{it.page.toString()})
+            if(e.pages.any{it.review==null && d.needsReview(it)}){
+                Text("Распознано не полностью",color=Terra)
+                Caption("Проверьте страницы: "+e.pages.filter{it.review==null && d.needsReview(it)}.joinToString{it.page.toString()})
+            }
             TextButton(onPages){Text("Проверить или переснять страницы")}
             TextButton(onRecognize,enabled=!recognizing){Text("Выбрать страницы для распознавания")}
         }
         TranscriptPanel(d,editable)
-        if(d.reviewed && !d.stale()){
+        if(d.reviewed && !d.stale() && !recognizing){
             Eyebrow("Рекомендации из документа")
-            if(e.tasks.isEmpty())Caption("Явных рекомендаций с задачами не найдено.")
-            e.tasks.separateVisits().distinctBy{it.key()}.forEach{s->
+            val allowed=e.allowedSuggestions()
+            if(allowed.isEmpty())Caption(if(e.pages.any{it.review!=null})"На страницах для сверки задачи вводятся вручную." else "Явных рекомендаций с задачами не найдено.")
+            allowed.separateVisits().distinctBy{it.key()}.forEach{s->
                 val linked=library.taskForSuggestion(d.id,s)
                 Panel{
                     Text(s.title,style=MaterialTheme.typography.titleMedium)
@@ -520,7 +524,9 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
 }
 
 @Composable fun ReviewScreen(d:Document,links:OwnerLinks,people:List<String> = emptyList(),showTasksInitially:Boolean=false,saving:Boolean=false,onBack:()->Unit,onOriginal:()->Unit,onConfirm:(String,String,String,String,List<Task>,OwnerChoice?,OwnerLinks?)->Unit){
-    val extracted=remember(d.extraction){d.extraction?.let{it.copy(tasks=it.tasks.separateVisits())} ?: Extraction()}
+    val extracted=remember(d.extraction,d.revision,d.ocrState){d.extraction?.let{
+        it.copy(tasks=if(d.stale() || d.ocrBusy())emptyList() else it.allowedSuggestions().separateVisits())
+    } ?: Extraction()}
     var title by rememberSaveable(d.id){mutableStateOf(if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.name else extracted.title.ifBlank{d.name})}
     var date by rememberSaveable(d.id){mutableStateOf(if(d.reviewed || d.metadataConfirmed || d.extraction==null)d.date else extracted.date ?: d.date)}
     var person by rememberSaveable(d.id){mutableStateOf(d.person)}
@@ -574,7 +580,10 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
         Caption("Оригинал уже сохранён на телефоне.")
     }else{
         Heading("Что добавим в план?","Выберите задачи, которые хотите добавить. Дату можно указать позже.")
-        if(extracted.tasks.isEmpty())Panel{Text("Явных рекомендаций с задачами не найдено");Caption("Позже Вы сможете добавить задачу вручную.")}
+        if(extracted.pages.any{it.review!=null})Panel{
+            Text("Страницы для сверки",style=MaterialTheme.typography.titleMedium)
+            Caption("По сомнительным или рукописным записям задач нет. Сохраните документ и сверьте эти страницы с оригиналом в его карточке.")
+        }else if(extracted.tasks.isEmpty())Panel{Text("Явных рекомендаций с задачами не найдено");Caption("Позже Вы сможете добавить задачу вручную.")}
         val plans=extracted.tasks.mapIndexed{i,t->
             schedules[i]?.let{json.decodeFromString<Task>(it)}
                 ?: Task(id="suggestion-$i",title="",due=isoMillis(t.date.orEmpty()),dateOnly=true)

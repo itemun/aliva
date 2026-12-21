@@ -11,8 +11,8 @@ android {
         applicationId = "dev.aliva.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.1.14-ocr.1"
+        versionCode = 16
+        versionName = "0.1.14-ocr.2"
         testInstrumentationRunner = "dev.aliva.app.MvpInstrumentation"
     }
     buildFeatures { compose = true; buildConfig = true }
@@ -22,6 +22,9 @@ android {
 dependencies {
     implementation("com.google.crypto.tink:tink-android:1.24.0")
     implementation("androidx.biometric:biometric:1.1.0")
+    // Biometric 1.1.0 brings Fragment 1.2.5 with a 16-bit request-code check.
+    // Compose activity result launchers use the full AndroidX registry range.
+    implementation("androidx.fragment:fragment:1.8.9")
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")
     implementation("androidx.camera:camera-view:1.4.2")

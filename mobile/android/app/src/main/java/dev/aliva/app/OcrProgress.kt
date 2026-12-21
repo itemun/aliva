@@ -76,16 +76,17 @@ data class OcrProgress(
 
     companion object{
         private fun newKey()=UUID.randomUUID().toString()
-        fun start(revision:Int,count:Int,selection:Set<Int>?,previous:OcrProgress?,handwritten:Boolean?=null):OcrProgress{
+        fun start(revision:Int,count:Int,selection:Set<Int>?,previous:OcrProgress?):OcrProgress{
             val saved=previous?.done.orEmpty()
             val ready=saved.map{it.pages.single().page}.toSet()
             val requested=selection ?: previous?.selected?.toSet() ?: (1..count).toSet()
             val numbers=(requested+ready).sorted()
             require(numbers.isNotEmpty() && numbers.first()>=1 && numbers.last()<=count){"Выберите страницы документа"}
-            val mode=handwritten ?: previous?.handwritten ?: false
-            return OcrProgress(revision,numbers.size,done=saved,selected=numbers,handwritten=mode,
+            // A legacy manual upload used a different server fingerprint. Keep completed
+            // pages, but never submit the old key with a different recognition mode.
+            return OcrProgress(revision,numbers.size,done=saved,selected=numbers,
                 requestIds=numbers.filterNot{it in ready}.associateWith{
-                    previous?.takeIf{it.handwritten==mode}?.requestIds?.get(it) ?: newKey()})
+                    previous?.takeUnless{it.handwritten}?.requestIds?.get(it) ?: newKey()})
         }
     }
 }

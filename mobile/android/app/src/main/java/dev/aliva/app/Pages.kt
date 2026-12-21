@@ -264,7 +264,7 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
     return (all-ready).ifEmpty{all}
 }
 
-@Composable fun RecognitionSelection(d:Document,onClose:()->Unit,onStart:(Set<Int>,Boolean)->Unit){
+@Composable fun RecognitionSelection(d:Document,onClose:()->Unit,onStart:(Set<Int>)->Unit){
     val store=LocalContext.current.app().store
     var pages by remember(d.id,d.revision){mutableStateOf(d.pages)}
     var error by remember{mutableStateOf(false)}
@@ -273,7 +273,6 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
         catch(e:Exception){error=true}
     }
     val progress=remember(d.ocr){d.ocr?.upgraded()}
-    var handwritten by rememberSaveable(d.id,d.revision){mutableStateOf(progress?.handwritten==true)}
     val ready=remember(progress){progress?.done.orEmpty().map{it.pages.single().page}.toSet()}
     val previous=d.extraction?.takeUnless{d.stale()}
     val known=remember(previous){previous?.pages.orEmpty().associateBy{it.page}}
@@ -304,16 +303,7 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
                             Caption("Отправим в облако только выбранные страницы. Оригинал останется на телефоне.")
                             if(ready.isNotEmpty())Caption("Уже готово: ${ready.size}. Эти страницы повторно не отправим.")
                             if(known.isNotEmpty())Caption("Повторное распознавание обновит ответ модели. Ваши исправления сохранятся.")
-                            if(chosen.isNotEmpty()){
-                                Row(Modifier.fillMaxWidth().toggleable(handwritten,role=Role.Checkbox){handwritten=it}
-                                    .heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically){
-                                    Checkbox(handwritten,null)
-                                    Spacer(Modifier.width(10.dp))
-                                    Text("Все выбранные страницы с почерком",style=MaterialTheme.typography.bodyMedium)
-                                }
-                                Caption(if(handwritten)"Сразу проверим почерк. Задачи можно будет ввести после сверки."
-                                    else "Определим почерк на каждом листе. Сложные фрагменты проверим повторно в облаке.")
-                            }
+                            if(chosen.isNotEmpty())Caption("Aliva сама определит почерк и повторно прочитает сложные фрагменты.")
                             if(chosen.size>15)Caption("После 60 запросов за час возможна пауза. Aliva продолжит автоматически.")
                         }
                         itemsIndexed(pages,key={_,page->page.id}){index,page->
@@ -342,7 +332,7 @@ internal fun defaultSelection(count:Int,progress:OcrProgress?,previous:Extractio
                         chosen.isEmpty() && ready.isNotEmpty()->"Сохранить готовые страницы"
                         progress!=null->"Продолжить"
                         else->"Распознать"
-                    },chosen.isNotEmpty() || ready.isNotEmpty()){onStart(chosen,handwritten)}
+                    },chosen.isNotEmpty() || ready.isNotEmpty()){onStart(chosen)}
                 }
             }
         }

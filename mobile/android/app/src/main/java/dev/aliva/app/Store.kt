@@ -392,13 +392,13 @@ class Store(val context:Context) {
             )
         })}
     }
-    suspend fun beginOcr(id:String,jobId:String,revision:Int?=null,selection:Set<Int>?=null,handwritten:Boolean?=null){
+    suspend fun beginOcr(id:String,jobId:String,revision:Int?=null,selection:Set<Int>?=null){
         change{library->
             val d=library.documents.first{it.id==id}
             require(revision==null || d.revision==revision){"Страницы изменились. Подтвердите отправку ещё раз."}
             val total=pageCount(d)
             val prev=d.ocr?.takeIf{it.revision==d.revision}?.upgraded()
-            val progress=OcrProgress.start(d.revision,total,selection,prev,handwritten)
+            val progress=OcrProgress.start(d.revision,total,selection,prev)
             library.copy(documents=library.documents.map{if(it.id!=id)it else d.copy(ocr=progress,ocrState="queued",ocrJobId=jobId,ocrError="")})
         }
     }

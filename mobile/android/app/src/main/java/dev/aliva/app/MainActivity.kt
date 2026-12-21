@@ -324,10 +324,10 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
         dismissButton={TextButton({needSettings=false}){Text("Позже")}})
     if(viewer!=null && current!=null)PagesViewer(current,viewer!!){viewer=null}
     current?.takeIf{it.id==cloudConfirm && !it.ocrBusy()}?.let{doc->
-        RecognitionSelection(doc,onClose={cloudConfirm=null}){selection,handwritten->
+        RecognitionSelection(doc,onClose={cloudConfirm=null}){selection->
             cloudConfirm=null
             if(selection.isNotEmpty() && !Recognition(c).configured)needSettings=true
-            else runAction{RecognitionWork.enqueue(c,doc,selection,handwritten)}
+            else runAction{RecognitionWork.enqueue(c,doc,selection)}
         }
     }
     remove?.let{doc->AlertDialog(onDismissRequest={remove=null},title={Text("Удалить документ?")},text={Text("Оригинал и распознанные данные будут удалены с телефона. Связанные задачи останутся без вложения.")},confirmButton={TextButton({remove=null;if(demo)documentId=null else runAction{RecognitionWork.cancel(c,doc);store.deleteDocument(doc);documentId=null;editingPages=false}}){Text("Удалить")}},dismissButton={TextButton({remove=null}){Text("Отмена")}})}

@@ -120,12 +120,12 @@ export function createServer({accessToken,recognizer,now=Date.now,timingLog}){
     ++count;
     return true;
   }
-  async function infer(images,asyncPage,handwritten=false,timing){
+  async function infer(images,asyncPage,handwritten=false,timing,onStage){
     const bytes=images.reduce((sum,image)=>sum+image.length,0);
     ++busy;++count;inFlightBytes+=bytes;
     if(!asyncPage)++legacy;
     try{
-      const data=await recognizer(images,{asyncPage,handwritten,chargeExtra,timing});
+      const data=await recognizer(images,{asyncPage,handwritten,chargeExtra,timing,onStage});
       return {code:200,body:validateResult(data,images.length)};
     }catch(e){
       if(!asyncPage)return {code:502,body:{error:'recognition_failed'}};
@@ -187,11 +187,17 @@ export function createServer({accessToken,recognizer,now=Date.now,timingLog}){
         if(!existing){
           const error=limit(images,true);
           if(error||jobs.size>=120)return send(429,{error:error??'try_later'});
-          const job={hash,expires:Infinity};
+          const job={hash,expires:Infinity,progress:{stage:'reading'}};
           jobs.set(id,job);
           const started=now(), timing=pageTimer(handwritten);
           timing?.('receive','-',requestStarted);
-          void infer(images,true,handwritten,timing).then(reply=>{
+          function onStage(stage,fragment,fragments){
+            // Only fixed stage names and counters may leave the service while a page is pending.
+            if(stage==='reading'||stage==='handwriting')job.progress={stage};
+            if(stage==='fragment'&&[1,2].includes(fragments)&&[1,2].includes(fragment)&&fragment<=fragments)
+              job.progress={stage,fragment,fragments};
+          }
+          void infer(images,true,handwritten,timing,onStage).then(reply=>{
             timing?.('total','-',requestStarted,reply.code);
             job.reply=reply;
             job.expires=now()+completedLifetime;
@@ -199,7 +205,8 @@ export function createServer({accessToken,recognizer,now=Date.now,timingLog}){
           });
         }
       }
-      return existing?.reply ? send(existing.reply.code,existing.reply.body) : send(202,{status:'running'});
+      const current=existing??jobs.get(id);
+      return current.reply ? send(current.reply.code,current.reply.body) : send(202,{status:'running',...current.progress});
     }catch{if(!res.headersSent)send(400,{error:'invalid_document'});}finally{if(small)--controls;else --uploads;}
   });
   const timer=setInterval(expire,30000).unref();

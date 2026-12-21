@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.os.Bundle
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import java.io.File
 
 /** Local regression suite by default. Explicit cloud=true uses a synthetic fixture only. */
@@ -48,6 +49,7 @@ class MvpInstrumentation:Instrumentation(){
         }
         try{runBlocking{
             val c=targetContext;val store=c.app().store;store.load();check(store.ready.value)
+            progressChecks()
             migrationCheck()
             val file=File(c.cacheDir,"camera/test-document.jpg").apply{parentFile!!.mkdirs()}
             val bitmap=Bitmap.createBitmap(20,20,Bitmap.Config.ARGB_8888)
@@ -337,6 +339,38 @@ class MvpInstrumentation:Instrumentation(){
             result.putString("stream","PASS: 0.1.13 migration, faults, low space, tamper, PIN, timeout, backup passwords, legacy ZIP, encrypted originals; 0.1.12 corrections, filtering, repeat calendar, multiple alerts, advance alarm, recommendation reminders, result flows; 0.1.11 dates, ownership safeguards, duplicate import, month, settings; 100 MiB PDF + overflow, 13 pages, sparse selection, 6+6+1, 0.1.9 progress, 6-page interruption/reload, retry and cancellation, late response rejection, legacy photo/PDF page counts, calendar undated sections and date assignment, backup roundtrip/integrity/traversal rejection/idempotence, durable OCR failure and recovery, preserved confirmed metadata, result-task linking, retained delivered notifications, multipage drafts, reload, ordering, replacement, PDF pages, stale OCR rejection, rerecognition task identity, partial results, import, legacy migration, suggestion identity and deduplication, editable source binding, persisted examination groups, profile separation, offline recognition failure, confirmation, real alarm delivery, completion, deletion, local password, date validation\n")
         };finish(Activity.RESULT_OK,result)}catch(t:Throwable){result.putString("stream","FAIL: ${t.javaClass.simpleName}: ${t.message}\n${t.stackTraceToString()}");finish(Activity.RESULT_CANCELED,result)}
     }
+    private suspend fun progressChecks(){
+        check(serverStage("""{"status":"running"}""")==OcrStage.GENERIC)
+        check(serverStage("unavailable")==OcrStage.GENERIC)
+        check(serverStage("""{"stage":"untrusted"}""")==OcrStage.GENERIC)
+        check(serverStage("""{"stage":"reading"}""")==OcrStage.READING)
+        check(serverStage("""{"stage":"handwriting"}""")==OcrStage.HANDWRITING)
+        check(serverStage("""{"stage":"fragment","fragment":1,"fragments":1}""")==OcrStage.FRAGMENT)
+        check(serverStage("""{"stage":"fragment","fragment":2,"fragments":2}""")==OcrStage.SECOND)
+        check(serverStage("""{"stage":"fragment","fragment":3,"fragments":2}""")==OcrStage.GENERIC)
+        check(elapsedLabel(1000,105000)=="1:44" && elapsedLabel(1000,3602000)=="1:00:01")
+        check(elapsedLabel(2000,1000)=="0:00")
+        val run="progress-test"
+        coroutineScope{(1..6).map{n->launch(Dispatchers.Default){OcrStages.report(run,n,OcrStage.READING)}}.joinAll()}
+        OcrStages.report("old",1,OcrStage.UPLOADING)
+        OcrStages.report(run,4,OcrStage.HANDWRITING)
+        val snapshot=OcrStages.forJob(run).first()
+        check(snapshot.size==6 && snapshot[4]==OcrStage.HANDWRITING && snapshot[1]==OcrStage.READING)
+        OcrStages.finish("old",1)
+        (1..6).forEach{OcrStages.finish(run,it)}
+        check(OcrStages.forJob(run).first().isEmpty())
+        val c=targetContext
+        val manager=c.getSystemService(NotificationManager::class.java)
+        val id="synthetic-document"
+        try{
+            OcrNotifications.completed(c,id)
+            val n=withTimeout(5000){while(manager.activeNotifications.none{it.tag==id})delay(100)
+                manager.activeNotifications.single{it.tag==id}.notification}
+            check(n.visibility==android.app.Notification.VISIBILITY_SECRET && n.contentIntent!=null)
+            check(!n.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString().contains(id))
+        }finally{manager.cancel(id,2)}
+    }
+
     // Opt-in visual QA on an isolated emulator with the synthetic regression profile.
     private suspend fun seedReadingDemo(){
         val c=targetContext
@@ -589,6 +623,7 @@ class MvpInstrumentation:Instrumentation(){
             db.setOcrState(draft.id,"first","failed","test")
             db=Store(c);db.load()
             val resume=doc().ocr!!
+            check(resume.startedAt>0L && resume.upgraded().startedAt==resume.startedAt)
             check(resume.done.map{it.pages.single().page}==listOf(1,2,3,5,6) && doc().extraction==null)
             check(defaultSelection(6,resume,null)==setOf(4))
             db.beginOcr(draft.id,"second")
@@ -609,7 +644,10 @@ class MvpInstrumentation:Instrumentation(){
             }
             check(savedBeforeAck.exceptionOrNull() is CancellationException && doc().ocr!!.pending.isEmpty())
             db=Store(c);db.load()
-            processBatch(db,doc(),"ack",listOf(1),{_,_->error("checkpointed page uploaded twice")},{})
+            var completed=0
+            processBatch(db,doc(),"ack",listOf(1),{_,_->error("checkpointed page uploaded twice")},{},
+                onSaved={check(doc().ocr==null && doc().extraction!=null);completed++})
+            check(completed==1)
             val committed=doc().extraction!!
             check(committed.pages.first().text=="Durable" && committed.pages.size==6)
             db.beginOcr(draft.id,"old")

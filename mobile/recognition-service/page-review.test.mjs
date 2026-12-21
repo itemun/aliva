@@ -58,7 +58,9 @@ test('timings report only stages, configured models and durations, including a f
 });
 test('clear print is one ordinary request, quoted proposals remain available',async()=>{
   const mock=provider(first);
-  const r=await recognize([input],config,mock.request);
+  const stages=[];
+  const r=await recognize([input],{...config,onStage:(...args)=>stages.push(args)},mock.request);
+  assert.deepEqual(stages,[['reading']]);
   assert.equal(mock.calls.length,1);
   assert.equal(mock.calls[0].model,'print');
   assert.equal(r.pages[0].checkedPrint,true);
@@ -68,7 +70,9 @@ test('clear print is one ordinary request, quoted proposals remain available',as
 test('mixed page uses no-thinking reread and independent crop, never accepts proposed tasks',async()=>{
   const mock=provider(mixed,hand,{text:'Визит 13'});
   let extra=0;
-  const r=await recognize([input],{...config,chargeExtra:()=>{extra++;return true}},mock.request);
+  const stages=[];
+  const r=await recognize([input],{...config,onStage:(...args)=>stages.push(args),chargeExtra:()=>{extra++;return true}},mock.request);
+  assert.deepEqual(stages,[['reading'],['handwriting'],['fragment',1,1]]);
   assert.deepEqual(mock.calls.map(c=>[c.model,c.reasoning_effort,c.store]),[['print',undefined,false],['hand','none',false],['hand','none',false]]);
   assert.equal(extra,2);
   assert.ok(mock.calls.every(c=>c.response_format.json_schema.strict));
@@ -87,7 +91,9 @@ test('mixed page uses no-thinking reread and independent crop, never accepts pro
 });
 test('explicit handwriting overrides printed classification, checks at most two bounded regions',async()=>{
   const mock=provider({...first,regions:[region,{...region,right:1001},region,{...region,top:100},{...region,top:120}]},{text:'Визит 1'},null);
-  const r=await recognize([input],{...config,handwritten:true},mock.request);
+  const stages=[];
+  const r=await recognize([input],{...config,handwritten:true,onStage:(...args)=>stages.push(args)},mock.request);
+  assert.deepEqual(stages,[['handwriting'],['fragment',1,2],['fragment',2,2]]);
   assert.deepEqual(mock.calls.map(c=>c.model),['hand','hand','hand']);
   assert.ok(mock.calls.every(c=>c.reasoning_effort==='none'));
   assert.equal(r.pages[0].review.fragments.length,2);

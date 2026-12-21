@@ -15,7 +15,8 @@ data class OcrProgress(
     val requestId:String? = null, // 0.1.9: one key for the next page of an ordered prefix
     val selected:List<Int> = emptyList(),
     val requestIds:Map<Int,String> = emptyMap(),
-    val handwritten:Boolean=false
+    val handwritten:Boolean=false,
+    val startedAt:Long=0L
 ) {
     val label get()="Готово: ${done.size} из $total"
     val pending get()=selected.filter{it in requestIds}
@@ -84,7 +85,7 @@ data class OcrProgress(
             require(numbers.isNotEmpty() && numbers.first()>=1 && numbers.last()<=count){"Выберите страницы документа"}
             // A legacy manual upload used a different server fingerprint. Keep completed
             // pages, but never submit the old key with a different recognition mode.
-            return OcrProgress(revision,numbers.size,done=saved,selected=numbers,
+            return OcrProgress(revision,numbers.size,done=saved,selected=numbers,startedAt=System.currentTimeMillis(),
                 requestIds=numbers.filterNot{it in ready}.associateWith{
                     previous?.takeUnless{it.handwritten}?.requestIds?.get(it) ?: newKey()})
         }

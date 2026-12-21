@@ -61,6 +61,34 @@ async function pageAPI(t,recognizer,now=Date.now){
     return [response.status,await response.json()];
   };
 }
+test('polling exposes isolated stage counters only, including after reattachment',async t=>{
+  const pending=[];
+  const post=await pageAPI(t,async(_,opts)=>{
+    const gate=Promise.withResolvers();
+    pending.push({gate,stage:opts.onStage});
+    return gate.promise;
+  });
+  const a=crypto.randomUUID(),b=crypto.randomUUID();
+  const poll=pageId=>post({pageId,action:'status'});
+  const first={pageId:a,images:[image]};
+  const reading=[202,{status:'running',stage:'reading'}];
+  assert.deepEqual(await post(first),reading);
+  assert.deepEqual(await post({...first,pageId:b}),reading);
+  pending[0].stage('handwriting');
+  assert.deepEqual(await post(first),[202,{status:'running',stage:'handwriting'}]);
+  assert.deepEqual(await poll(b),reading);
+  for(const n of [1,2]){
+    pending[0].stage('fragment',n,2);
+    pending[0].stage('fragment',10,12);
+    pending[0].stage('sensitive');
+    assert.deepEqual(await poll(a),[202,{status:'running',stage:'fragment',fragment:n,fragments:2}]);
+  }
+  assert.equal(pending.length,2);
+  pending[0].gate.resolve(raw);
+  pending[1].gate.resolve(raw);
+  assert.deepEqual(await poll(a),[200,result]);
+  assert.deepEqual(await poll(b),[200,result]);
+});
 test('page reattachment is authenticated, idempotent and available at capacity; ack removes the result',async t=>{
   let calls=0,now=0;
   const gate=Promise.withResolvers();

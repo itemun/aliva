@@ -48,7 +48,7 @@ fun Document.statusLine():String{
     return status.label
 }
 
-@Composable fun ProgressLine(d:Document){
+@Composable fun ProgressLine(d:Document,detail:Boolean=false){
     val manager=LocalContext.current.getSystemService(android.net.ConnectivityManager::class.java)
     var offline by remember{mutableStateOf(manager.activeNetwork==null)}
     if(d.ocrBusy())DisposableEffect(manager){
@@ -59,8 +59,11 @@ fun Document.statusLine():String{
         val registered=runCatching{manager.registerDefaultNetworkCallback(callback)}.isSuccess
         onDispose{if(registered)manager.unregisterNetworkCallback(callback)}
     }
+    if(d.ocrBusy()){
+        key(d.ocrJobId){RunningProgress(d,offline,detail)}
+        return
+    }
     Text(d.statusLine(),style=MaterialTheme.typography.bodyMedium,color=Terra)
-    if(d.ocrBusy() && offline)Caption("Нет сети. Продолжим автоматически, когда появится интернет.")
     d.ocr?.takeIf{it.total>0}?.let{progress->
         LinearProgressIndicator(progress={progress.done.size.toFloat()/progress.total},modifier=Modifier.fillMaxWidth())
     }

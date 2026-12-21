@@ -76,7 +76,8 @@ object RecognitionWork {
 }
 
 internal suspend fun processBatch(store:Store,d:Document,job:String,numbers:List<Int>,
-    recognize:suspend (DocumentPage,String)->Extraction,ack:suspend(String)->Unit):Map<Int,PageFailure> {
+    recognize:suspend (DocumentPage,String)->Extraction,ack:suspend(String)->Unit,
+    onSaved:()->Unit={}):Map<Int,PageFailure> {
     val progress=checkNotNull(d.ocr)
     require(progress.revision==d.revision && numbers.size<=OCR_PARALLELISM && numbers.all{it in progress.selected})
     val pages=withContext(Dispatchers.IO){store.pages(d)}
@@ -107,6 +108,7 @@ internal suspend fun processBatch(store:Store,d:Document,job:String,numbers:List
     if(latest.done.size==latest.total){
         val previous=current.extraction?.takeUnless{current.stale()}
         store.saveExtraction(d.id,latest.combine(previous),d.revision,job)
+        onSaved()
         return emptyMap()
     }
     return failures
@@ -128,12 +130,16 @@ class RecognitionWorker(c:Context,p:WorkerParameters):CoroutineWorker(c,p){
         val client=Recognition(applicationContext)
         try{
             store.setOcrState(d.id,job,"running")
+            val pageNumbers=numbers.associateBy{d.ocr.requestIds[it]}
             val errors=processBatch(store,d,job,numbers,{page,key->
-                withTimeoutOrNull(320_000L){
-                    try{client.recognizePage(d,page,key)}
-                    catch(e:IOException){throw PageFailure("Сервер не отвечает. Проверьте подключение к интернету.",transient=true)}
-                } ?: throw PageFailure("Сервер не ответил вовремя.",transient=true)
-            },client::acknowledge)
+                val number=pageNumbers.getValue(key)
+                try{
+                    withTimeoutOrNull(320_000L){
+                        try{client.recognizePage(d,page,key){OcrStages.report(job,number,it)}}
+                        catch(e:IOException){throw PageFailure("Сервер не отвечает. Проверьте подключение к интернету.",transient=true)}
+                    } ?: throw PageFailure("Сервер не ответил вовремя.",transient=true)
+                }finally{OcrStages.finish(job,number)}
+            },client::acknowledge,onSaved={OcrNotifications.completed(applicationContext,d.id)})
             if(errors.isEmpty())return Result.success()
             val retry=errors.values.all{it.transient && (it.quota || runAttemptCount<3)}
             val reason=errors.values.firstOrNull{!it.transient} ?: errors.values.first()

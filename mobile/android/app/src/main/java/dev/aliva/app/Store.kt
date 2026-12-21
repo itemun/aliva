@@ -430,6 +430,7 @@ class Store(val context:Context) {
 
 }
 class AlivaApplication:Application(){
+    @Volatile var visible=false
     val scope=CoroutineScope(SupervisorJob()+Dispatchers.IO)
     val store by lazy{Store(this)}
     override fun onCreate(){

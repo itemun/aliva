@@ -87,6 +87,7 @@ export async function readPage(image,config,prompt,schema,validate,request){
     return {raw,clean,page:clean.pages[0],print};
   });
 
+  config.onStage?.(config.handwritten?'handwriting':'reading');
   let attempt=await full(config.handwritten===true);
   if(attempt.print)return {...attempt.clean,pages:[{...attempt.page,checkedPrint:true}]};
   const first=attempt.page.text;
@@ -99,6 +100,7 @@ export async function readPage(image,config,prompt,schema,validate,request){
         config.timing?.('hand_page',config.handwritingModel,performance.now(),'quota_skip');
         throw new Error('budget');
       }
+      config.onStage?.('handwriting');
       const second=await full(true);
       if(second.page.status==='unreadable' && attempt.page.status!=='unreadable')reason='unavailable';
       else attempt=second;
@@ -106,11 +108,13 @@ export async function readPage(image,config,prompt,schema,validate,request){
   }
   const {raw,clean,page}=attempt;
   const fragments=[];
-  for(const {box,quote} of regionsFor(raw,page)){
+  const regions=regionsFor(raw,page);
+  for(const {box,quote} of regions){
     let alternative='';
     try{
       if(reason!=='unavailable'){
         const n=fragments.length+1;
+        config.onStage?.('fragment',n,regions.length);
         const crop=await measured('crop_'+n,'-',()=>enlarge(image,box));
         if(allow())alternative=await measured('read_'+n,config.handwritingModel,async()=>
           bounded((await request(crop,true,fragmentPrompt,textSchema,1800)).text,3500));

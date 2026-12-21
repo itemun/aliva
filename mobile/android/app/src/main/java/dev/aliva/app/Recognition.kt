@@ -106,19 +106,23 @@ class Recognition(private val c:Context){
         }
     }
 
-    suspend fun recognizePage(d:Document,page:DocumentPage,id:String):Extraction=withContext(Dispatchers.IO){
+    internal suspend fun recognizePage(d:Document,page:DocumentPage,id:String,
+        onStage:(OcrStage)->Unit={}):Extraction=withContext(Dispatchers.IO){
         if(!configured)throw PageFailure("Подключите распознавание в настройках.")
         val poll=RecognitionRequest(pageId=id,action="status")
         var upload=false
         var sent=false
+        onStage(OcrStage.CONNECTING)
         while(true){
             ensureActive()
             val (code,body)=if(upload)uploads.withPermit{
+                onStage(OcrStage.PREPARING)
                 val image=try{pageImage(d,page)}catch(e:Exception){
                     throw PageFailure("Не удалось открыть страницу. Проверьте оригинал или переснимите её.")
                 }
                 if(image.length>5*1024*1024)throw PageFailure("Фото слишком большое. Откройте «Изменить страницы» и переснимите лист.")
                 sent=true
+                onStage(OcrStage.UPLOADING)
                 send(RecognitionRequest(pageId=id,images=listOf(image),handwritten=d.ocr?.handwritten==true))
             }else send(poll)
             when(code){
@@ -132,7 +136,12 @@ class Recognition(private val c:Context){
                         throw PageFailure("Сервер вернул неполную страницу.",renew=true)
                     return@withContext result.checkedForReview(d.ocr?.handwritten==true)
                 }
-                202->{upload=false;delay(3000)}
+                202->{
+                    upload=false
+                    val stage=serverStage(body)
+                    onStage(stage)
+                    delay(if(stage.fastPoll)1000L else 3000L)
+                }
                 400,404->{
                     // Missing job after expiry/restart, or a previous synchronous server.
                     if(!upload && !sent)upload=true

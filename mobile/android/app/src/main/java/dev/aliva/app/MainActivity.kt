@@ -60,29 +60,41 @@ private val taskSaver=Saver<Task?,String>(
 class MainActivity:androidx.fragment.app.FragmentActivity(){
     private val session by lazy{ViewModelProvider(this)[AlivaSession::class.java]}
     override fun onStop(){
+        app().visible=false
         if(!isChangingConfigurations && session.unlocked)session.backgroundAt=SystemClock.elapsedRealtime()
         super.onStop()
     }
     override fun onStart(){
+        app().visible=true
         session.resume(SystemClock.elapsedRealtime(),LocalAccount(this).timeout)
         super.onStart()
     }
     private var requestedTask by mutableStateOf<String?>(null)
+    private var requestedDocument by mutableStateOf<String?>(null)
     override fun onCreate(savedInstanceState:Bundle?){
         super.onCreate(savedInstanceState)
         if(Build.VERSION.SDK_INT>=33)setRecentsScreenshotEnabled(false)
         else window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         requestedTask=intent.getStringExtra("taskId")
-        setContent{AlivaTheme{AlivaRoot(requestedTask=requestedTask)}}
+        requestedDocument=intent.getStringExtra(OcrNotifications.EXTRA)
+        setContent{AlivaTheme{AlivaRoot(requestedTask=requestedTask,requestedDocument=requestedDocument)}}
     }
     override fun onResume(){
         super.onResume()
         if(app().store.ready.value)app().scope.launch{Reminders.refresh(applicationContext)}
     }
-    override fun onNewIntent(intent:Intent){super.onNewIntent(intent);requestedTask=intent.getStringExtra("taskId")}
+    override fun onNewIntent(intent:Intent){
+        super.onNewIntent(intent)
+        requestedTask=intent.getStringExtra("taskId")
+        requestedDocument=intent.getStringExtra(OcrNotifications.EXTRA)
+    }
+    fun consumeDocumentRequest(){
+        requestedDocument=null
+        intent.removeExtra(OcrNotifications.EXTRA)
+    }
 }
 
-@Composable fun AlivaRoot(demo:Boolean=false,initial:String="home",requestedTask:String?=null){
+@Composable fun AlivaRoot(demo:Boolean=false,initial:String="home",requestedTask:String?=null,requestedDocument:String?=null){
     val c=LocalContext.current; val store=c.app().store;val account=remember{LocalAccount(c)}
     val session=remember{ViewModelProvider(c as ComponentActivity)[AlivaSession::class.java]}
     val holder=rememberSaveableStateHolder()
@@ -100,7 +112,7 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
                 Caption("При первом запуске Aliva зашифрует и проверит данные. Это может занять несколько минут.")
             }
             !session.unlocked->AccountScreen(account){session.unlocked=true}
-            else->holder.SaveableStateProvider("archive"){AppScreen(demo,initial,requestedTask){session.unlocked=false}}
+            else->holder.SaveableStateProvider("archive"){AppScreen(demo,initial,requestedTask,requestedDocument){session.unlocked=false}}
         }
     }
 }
@@ -146,7 +158,7 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
     }
 }
 
-@Composable fun AppScreen(demo:Boolean,initial:String,requestedTask:String?,onLock:()->Unit){
+@Composable fun AppScreen(demo:Boolean,initial:String,requestedTask:String?,requestedDocument:String?,onLock:()->Unit){
     val c=LocalContext.current;val scope=rememberCoroutineScope();val store=c.app().store
     val actual by store.state.collectAsStateWithLifecycle();var preview by remember{mutableStateOf(demoLibrary().let{if(initial=="saved")it.copy(documents=it.documents.map{d->d.copy(reviewed=true)})else it})};val library=if(demo)preview else actual
     var tab by rememberSaveable{mutableStateOf(if(initial in listOf("home","calendar","documents"))initial else "home")}
@@ -236,6 +248,17 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
     LaunchedEffect(requestedTask){if(requestedTask!=null && requestedTask!=handledTask){
         taskEditor=library.tasks.firstOrNull{it.id==requestedTask};handledTask=requestedTask
     }}
+    LaunchedEffect(requestedDocument){
+        if(requestedDocument!=null && !demo){
+            (c as? MainActivity)?.consumeDocumentRequest()
+            when{
+                library.documents.none{it.id==requestedDocument}->notice="Документ уже удалён."
+                editingPages || capturing || review || taskEditor!=null || busy || viewer!=null || cloudConfirm!=null || settings ->
+                    notice="Распознавание завершено. Результат доступен в документах."
+                else->{tab="documents";attention=false;documentId=requestedDocument}
+            }
+        }
+    }
     val current=library.documents.firstOrNull{it.id==documentId}
     if(capturing && current!=null){CapturePages(current,replacement,onFiles={capturing=false;replacement=null;chooseFiles(current.id)},onDone={capturing=false;replacement=null;closeIfEmptyDraft(current.id)},onSaved={},onError={error=it;android.widget.Toast.makeText(c,it,android.widget.Toast.LENGTH_LONG).show()});return}
     BackHandler(enabled=taskEditor==null && !editingPages && (settings || current!=null || attention)){when{
@@ -245,7 +268,7 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
         else->{attention=false;tab="home"}
     }}
     val pageScroll=rememberScrollState()
-    LaunchedEffect(tab,documentId,settings,review,editingPages){pageScroll.scrollTo(0)}
+    LaunchedEffect(tab,documentId,settings,review,editingPages,current?.ocrJobId){pageScroll.scrollTo(0)}
     Scaffold(containerColor=Cream,topBar={
         Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal=20.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween){
             Brand()
@@ -409,18 +432,23 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
             }
         }
     }
-    Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
-        Text(d.displayName(),style=MaterialTheme.typography.headlineMedium)
-        Caption("${d.person} · ${d.dateLabel()}")
+    val metadata:@Composable ()->Unit={
         if(d.reviewed || d.metadataConfirmed){Tag(d.category)}
         TextButton(onReview){Icon(Icons.Outlined.Edit,null,Modifier.size(18.dp));Spacer(Modifier.width(6.dp));Text("Редактировать документ")}
         if(!d.reviewed && !d.metadataConfirmed && d.extraction!=null)Tag("Название и дата ещё не подтверждены")
     }
-    OriginalCard(d,onOpen)
-    TextButton(onPages,enabled=!recognizing){Text("Изменить страницы")}
+    Column(verticalArrangement=Arrangement.spacedBy(8.dp)){
+        Text(d.displayName(),style=MaterialTheme.typography.headlineMedium)
+        Caption("${d.person} · ${d.dateLabel()}")
+        if(!recognizing)metadata()
+    }
+    if(!recognizing){
+        OriginalCard(d,onOpen)
+        TextButton(onPages){Text("Изменить страницы")}
+    }
     if(recognizing || d.ocrState=="failed")Panel{
         val progress=d.ocr
-        ProgressLine(d)
+        ProgressLine(d,detail=true)
         if(d.ocrError.isNotBlank()){
             Text(d.ocrError)
             if(!recognizing && (d.ocrError.contains("сним") || d.ocrError.contains("оригинал")))
@@ -434,7 +462,8 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
             }
         }
         if(recognizing){
-            Caption("Можно закрыть экран. Прогресс сохраняется на телефоне.")
+            if(OcrNotifications.enabled(LocalContext.current))Caption("Можно свернуть Aliva. Когда всё будет готово, придёт уведомление.")
+            else Caption("Можно закрыть экран. Прогресс сохраняется на телефоне.")
             TextButton(onCancelRecognition){Text("Остановить распознавание")}
         }else{
             if(d.ocrError.contains("код доступа") || d.ocrError.contains("настройках"))
@@ -444,6 +473,10 @@ class MainActivity:androidx.fragment.app.FragmentActivity(){
             TextButton(onRecognize){Text(if(progress==null)"Повторить распознавание" else "Продолжить распознавание")}
         }
         if(d.extraction!=null)Caption("Ниже — результат предыдущего распознавания.")
+    }
+    if(recognizing){
+        Column(verticalArrangement=Arrangement.spacedBy(8.dp)){metadata()}
+        OriginalCard(d,onOpen)
     }
     when{
         recognizing || d.ocrState=="failed"->{}
